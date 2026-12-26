@@ -1,0 +1,11 @@
+# Build outputs & runtime logs
+bin/
+obj/
+dist/
+.vs/
+*.tmp
+*.user
+*.suo
+release/crash.log
+release/*_new.exe
+release/*.pdb
