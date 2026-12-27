@@ -2903,11 +2903,24 @@ namespace DotFloatChat
             UpdateLiveStatusIndicators(now, effectiveBufferSec, remainBuf, fastTracked);
 
             if (_queueStore.IsPaused || _isQueueSending) return;
-            if (_pendingBusySinceUtc != DateTime.MinValue) return; // Guard against busy-debounce blind spot
             if (!_webViewReady || _webView.CoreWebView2 == null) return;
             if (_webViewReadySinceUtc != DateTime.MinValue && (now - _webViewReadySinceUtc).TotalSeconds < 2.5)
             {
                 return;
+            }
+
+            // Promote stale pending-busy debounce (JS only posts on transitions, so a single busy=true never sends a 2nd ping)
+            if (_pendingBusySinceUtc != DateTime.MinValue)
+            {
+                if ((now - _pendingBusySinceUtc).TotalSeconds < 2.0)
+                {
+                    return;
+                }
+                _dotBusy = true;
+                if (string.IsNullOrEmpty(_dotBusyDetail)) _dotBusyDetail = "云电脑运行中";
+                if (_dotBusySinceUtc == DateTime.MinValue) _dotBusySinceUtc = _pendingBusySinceUtc;
+                _pendingBusySinceUtc = DateTime.MinValue;
+                if (_waitingForDotReply) _sawBusyAfterSend = true;
             }
 
             // Never auto-continue or advance to next task when current task is blocked
@@ -2917,24 +2930,28 @@ namespace DotFloatChat
             }
 
             // Parallel DAG Mode: if we have a free slot (< MaxParallel) AND a dependency-ready, non-conflicting task,
-            // feed it once Dot finishes the current reply turn instead of blocking behind still-running worktrees!
+            // feed it once Dot finishes streaming its chat reply (allow feeding even while background cloud worktrees show "云电脑运行中"!).
             bool parallelReadyToFeed = _queueStore.IsParallelDagMode
                 && readyCandidate != null
                 && _queueStore.InFlightCount < _queueStore.MaxParallel;
 
             if (parallelReadyToFeed)
             {
-                if (_dotBusy)
+                bool activelyStreaming = _dotBusy && (
+                    string.Equals(_dotBusyDetail, "生成中", StringComparison.Ordinal)
+                    || string.Equals(_dotBusyDetail, "输出中", StringComparison.Ordinal));
+                if (activelyStreaming)
                 {
                     if (_waitingForDotReply) _sawBusyAfterSend = true;
                     return;
                 }
                 int feedBuf = fastTracked ? Math.Min(baseBufferSec, 12) : Math.Min(baseBufferSec, 35);
                 if (feedBuf < 10) feedBuf = 10;
+                double quietForPar = _lastDotActivityUtc == DateTime.MinValue ? idleSec : quietSec;
                 double sinceSendPar = _lastQueueSendUtc == DateTime.MinValue
-                    ? stableIdle
+                    ? quietForPar
                     : (now - _lastQueueSendUtc).TotalSeconds;
-                bool settledForFeed = stableIdle >= feedBuf
+                bool settledForFeed = quietForPar >= feedBuf
                     && (!_waitingForDotReply
                         || _sawBusyAfterSend
                         || fastTracked
