@@ -321,13 +321,13 @@ impl Ui<'_> {
         self.step(&[&format!("double={a},{c}")])
     }
 }
-fn start<'a>(cfg: &'a Env, model: &str, proof: &Path, temp: &Path) -> Result<Ui<'a>> {
+fn start<'a>(cfg: &'a Env, fixture: &Path, proof: &Path, temp: &Path) -> Result<Ui<'a>> {
     let log = proof.join("launch.log");
     let mut owner = Guard(
         controller(cfg, temp)
             .arg("--desktop")
             .arg(cfg.app())
-            .arg(cfg.fixture(model))
+            .arg(fixture)
             .arg("240")
             .stdout(File::create(&log)?)
             .stderr(File::create(proof.join("launch.err"))?)
@@ -388,6 +388,93 @@ fn start<'a>(cfg: &'a Env, model: &str, proof: &Path, temp: &Path) -> Result<Ui<
 }
 pub fn run(cfg: &Env, job: &str, profile: &str) -> Result<(String, String)> {
     ensure!(oid(job) && cases::known(profile), "unknown test");
+    let model = cases::model(profile);
+    run_copy(cfg, job, profile, model, &cfg.fixture(model))
+}
+// Local only. No cloud task can select a fixture path or enqueue this sweep.
+pub fn gallery(cfg: &Env, selected: &[String]) -> Result<()> {
+    let root = cfg
+        .app()
+        .join("runtime/resources/stafsim-workspace/projects");
+    let pin = read(cfg.runtime("pinned.json"))?;
+    ensure!(cfg.fingerprint()? == pin, "untrusted payload");
+    regular(&root)?;
+    let mut names = Vec::new();
+    for entry in fs::read_dir(&root)? {
+        let path = entry?.path();
+        regular(&path)?;
+        if path.extension().and_then(|e| e.to_str()) != Some("staf") {
+            continue;
+        }
+        let name = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .context("project name")?;
+        ensure!(
+            path.is_file()
+                && name
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || b"_-".contains(&c)),
+            "unsafe project name"
+        );
+        names.push(name.to_owned());
+    }
+    names.sort();
+    ensure!(!names.is_empty(), "no packaged projects");
+    let total = names.len();
+    if !selected.is_empty() {
+        names.retain(|name| selected.contains(name));
+        ensure!(
+            names.len() == selected.len(),
+            "unknown or duplicate gallery project"
+        );
+    }
+    let batch = id(&format!(
+        "gallery/{}/{}/{}",
+        cfg.rev,
+        now(),
+        std::process::id()
+    ));
+    let report = cfg
+        .root
+        .join("evidence")
+        .join(format!("gallery-{batch}.json"));
+    let mut results = Vec::new();
+    let mut passed = 0;
+    for model in &names {
+        let job = id(&format!("{batch}/{model}"));
+        let (state, _) = run_copy(
+            cfg,
+            &job,
+            "GALLERY",
+            model,
+            &root.join(format!("{model}.staf")),
+        )?;
+        if state == "STEPS_OK" {
+            passed += 1
+        }
+        println!("{model} {state} {job}");
+        results.push(json!({"model":model,"job":job,"state":state}));
+        write(
+            &report,
+            &json!({"rev":cfg.rev,"payload":pin["payload"],"packaged":total,"projects":names.len(),"passed":passed,"results":results}),
+            true,
+        )?;
+    }
+    ensure!(
+        passed == names.len(),
+        "gallery {passed}/{} opened",
+        names.len()
+    );
+    Ok(())
+}
+fn run_copy(
+    cfg: &Env,
+    job: &str,
+    profile: &str,
+    model: &str,
+    fixture: &Path,
+) -> Result<(String, String)> {
     let proof = cfg.root.join("evidence").join(job);
     fs::create_dir(&proof)?;
     let pin = read(cfg.runtime("pinned.json"))?;
@@ -396,13 +483,18 @@ pub fn run(cfg: &Env, job: &str, profile: &str) -> Result<(String, String)> {
         "payload or controller has changed"
     );
     preflight(cfg)?;
-    let model = cases::model(profile);
     let folder = cfg.root.join("sessions").join(job);
     fs::create_dir(&folder)?;
     let temp = Scratch(folder);
-    let mut ui = start(cfg, model, &proof, &temp.0)?;
+    let expected = digest(fixture)?;
+    let mut ui = start(cfg, fixture, &proof, &temp.0)?;
     let before = digest(&ui.dir.join("fixture.staf"))?;
-    let mut result = cases::run(&mut ui, profile);
+    ensure!(before == expected, "wrong fixture copy");
+    let mut result = if profile == "GALLERY" {
+        cases::gallery_open(&mut ui, &read(fixture)?)
+    } else {
+        cases::run(&mut ui, profile)
+    };
     let after = digest(&ui.dir.join("fixture.staf"))?;
     if (profile != "SAVE" && before != after)
         || (profile == "SAVE" && result.is_ok() && before == after)

@@ -629,7 +629,6 @@ fn retry_delay(reason: &str, tries: u8) -> Option<u64> {
         && (reason.contains("fetch")
             || reason.contains("command error")
             || reason.contains("resource guard")
-            || reason.contains("timeout")
             || reason == "stopped"))
         .then_some(30 * u64::from(tries))
 }
@@ -658,6 +657,9 @@ fn backoff_only_for_transient_fetch_errors() {
         Some(30)
     );
     assert_eq!(retry_delay("wrong branch base", 1), None);
+    // A task that exhausts its wall-clock budget must release the slot once.
+    assert_eq!(retry_delay("timeout", 1), None);
+    assert_eq!(retry_delay("timeout", 2), None);
 }
 
 fn collect(root: &Path, l: &mut Ledger, run: &mut Running) -> Result<()> {

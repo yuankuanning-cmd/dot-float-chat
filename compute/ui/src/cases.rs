@@ -44,7 +44,7 @@ const CHANGES: &str = r#"dialog[aria-labelledby="changes-title"][open]"#;
 fn inspect(ui: &Ui, name: &str) -> Result<String> {
     Ok(fs::read_to_string(ui.proof.join(format!("{name}.html")))?)
 }
-fn open_model(ui: &mut Ui) -> Result<()> {
+fn open_copy(ui: &mut Ui, ready: &str) -> Result<String> {
     ui.stage = "文件菜单打开工程副本";
     ui.step(&[
         "click=.menu-label",
@@ -53,19 +53,41 @@ fn open_model(ui: &mut Ui) -> Result<()> {
         "400",
         "pick=fixture",
     ])?;
-    ui.step(&[
-        "wait=18|.canvas-stage canvas",
-        r#"wait=15|input[aria-label="仿真时长"]"#,
-        "500",
-    ])?;
+    ui.step(&["wait=18|.canvas-stage canvas", ready, "500"])?;
     ui.snap("opened")?;
-    let h = inspect(ui, "opened")?;
+    inspect(ui, "opened")
+}
+fn open_model(ui: &mut Ui) -> Result<()> {
+    let h = open_copy(ui, r#"wait=15|input[aria-label="仿真时长"]"#)?;
     ensure!(
         !h.contains("打开失败")
             && (h.contains("121 个元件 · 125 条连线") || h.contains("55 个元件 · 61 条连线")),
         "check opened model topology"
     );
     Ok(())
+}
+pub(super) fn gallery_open(ui: &mut Ui, model: &Value) -> Result<&'static str> {
+    // Power-flow projects do not have a transient duration input.
+    let h = open_copy(
+        ui,
+        "wait=15|.status-details > span:first-child:not([class])",
+    )?;
+    ui.stage = "核对内置工程元件、连线和任务数";
+    let count = |v: &Value| v.as_array().map(Vec::len).context("missing project list");
+    let devices = count(&model["project"]["devices"])?;
+    let connections = count(&model["project"]["connections"])?;
+    let jobs = count(&model["studyset"]["jobs"])?;
+    let topology = format!("{devices} 个元件 · {connections} 条连线");
+    ui.record(&format!("expected {topology}, jobs={jobs}"))?;
+    ensure!(
+        devices > 0 && jobs > 0 && !h.contains("打开失败") && h.contains(&format!(">{topology}<")),
+        "unexpected gallery topology"
+    );
+    ensure!(
+        jobs <= 1 || h.contains(&format!(">{jobs} 个任务<")),
+        "unexpected gallery job count"
+    );
+    Ok("文件菜单打开安装包内置工程副本，核对画板拓扑计数与多任务计数。未执行数值验收")
 }
 fn blank(ui: &mut Ui) -> Result<()> {
     ui.stage = "新建空白画板";

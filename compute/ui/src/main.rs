@@ -394,6 +394,7 @@ fn main() -> Result<()> {
         Some("pin") => cfg.pin(),
         Some("collect") => relay::collect(&cfg),
         Some("serve") => relay::serve(&cfg),
+        Some("gallery") => desktop::gallery(&cfg, &args[3..]),
         Some("local") => {
             let name = args.get(3).context("profile")?;
             ensure!(cases::known(name), "unknown local profile");
@@ -403,6 +404,6 @@ fn main() -> Result<()> {
             ensure!(out.0 == "STEPS_OK", "check did not pass");
             Ok(())
         }
-        _ => bail!("dot-ui <root> pin | collect | serve | local <profile>"),
+        _ => bail!("dot-ui <root> pin | collect | serve | gallery | local <profile>"),
     }
 }
