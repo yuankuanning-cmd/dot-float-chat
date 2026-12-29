@@ -221,11 +221,25 @@ pub fn run(ui: &mut Ui, name: &str) -> Result<&'static str> {
         }
         "MONITOR" => {
             ui.stage = "打开监控";
-            ui.step(&[
-                r#"click=button[aria-label="系统监控"]"#,
-                "wait=.monitor-details > summary",
-            ])?;
+            ui.step(&[r#"click=button[aria-label="系统监控"]"#])?;
+            // A detached monitor has its own renderer. A controller session
+            // opened before the click remains attached to the drawing.
+            for attempt in 0..5 {
+                sleep(Duration::from_millis(350));
+                match ui.step(&["wait=2|.monitor-details > summary"]) {
+                    Ok(()) => break,
+                    Err(e) if attempt < 4 && e.to_string().contains("等待 UI 状态超时") => {
+                        continue
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
             ui.snap("monitor")?;
+            let h = inspect(ui, "monitor")?;
+            ensure!(
+                h.contains("观测测点") && h.contains("模型测点") && h.contains("LN01.p.01"),
+                "missing monitor points"
+            );
             Ok("从十馈线副本打开监控，找到观测点面板")
         }
         "DRAFT" => {
