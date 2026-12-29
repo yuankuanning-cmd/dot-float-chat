@@ -1,0 +1,466 @@
+//! Send missing evidence in order. An evidence receipt cannot resume a task.
+use super::*;
+
+fn current(q: &Value, j: &Record) -> bool {
+    !j.instance.is_empty()
+        && wire::oid(&j.id)
+        && wire::key(&j.key)
+        && q["InFlight"].as_array().is_some_and(|tasks| {
+            tasks.iter().any(|t| {
+                t["Id"] == j.instance
+                    && t["TaskKey"] == j.key
+                    && t["Legacy"] != true
+                    && t["Exclusive"] != true
+            })
+        })
+}
+
+pub(super) fn request(l: &mut Ledger, q: &Value, line: &str) {
+    let parts: Vec<_> = line.split_whitespace().collect();
+    let (key, oid) = match parts.as_slice() {
+        ["LOCALDETAIL1", key, id] if wire::key(key) => (Some(*key), *id),
+        ["LOCALDETAIL1", id] => (None, *id),
+        // A logged request may be phrased as a sentence. Require an explicit
+        // request, one exact object and its exact task, never a short hash.
+        _ if line.contains('请')
+            && ["补回", "回传", "提供", "补发", "返回"]
+                .iter()
+                .any(|s| line.contains(s)) =>
+        {
+            let words: Vec<_> = line
+                .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                .collect();
+            if !words.contains(&"LOCALDETAIL1") {
+                return;
+            }
+            let mut ids = words.iter().copied().filter(|s| wire::oid(s));
+            let Some(id) = ids.next() else { return };
+            if ids.next().is_some() {
+                return;
+            }
+            let Some(j) = l
+                .jobs
+                .iter()
+                .find(|j| j.id == id && words.contains(&j.key.as_str()))
+            else {
+                return;
+            };
+            (Some(j.key.as_str()), id)
+        }
+        _ => return,
+    };
+    let Some(index) = l.jobs.iter().position(|j| {
+        j.id == oid
+            && key.is_none_or(|k| k == j.key)
+            && j.finished != 0
+            && j.sent != 0
+            && matches!(j.outcome.as_str(), "fail" | "env_error")
+            && !j.detail_sent
+            && current(q, j)
+    }) else {
+        return;
+    };
+    let j = &mut l.jobs[index];
+    j.detail_pending = true;
+    // A repeated request must not change the source used to reconstruct a
+    // partially sent automatic supplement after a service restart.
+    if !j.detail_requested && j.detail_tags.is_empty() {
+        j.detail_requested = true;
+        j.detail_cache = None;
+    }
+}
+
+fn extract(root: &Path, j: &Record) -> String {
+    let ev = root.join("evidence").join(&j.id);
+    let ev = if j.notice.contains(" FAST_SCREEN ") {
+        ev.join("screen")
+    } else {
+        ev
+    };
+    let tests = optimize::read(&ev.join("tests.json"));
+    let mut details = BTreeMap::<String, Vec<String>>::new();
+    let covered = if j.detail_requested {
+        ""
+    } else {
+        j.notice.as_str()
+    };
+    let mut left = 32_000usize;
+    let mut overflow = false;
+    let mut add = |label: String, log: String| {
+        let mut fact = diagnostics::expanded(&log, covered);
+        if fact.is_empty() {
+            let brief = diagnostics::failure(&log);
+            if !brief.is_empty() && !covered.contains(&brief) {
+                fact = brief;
+            }
+        }
+        if fact.is_empty() {
+            return;
+        }
+        if !details.contains_key(&fact) {
+            let n = fact.chars().count();
+            if n > left {
+                overflow = true;
+                return;
+            }
+            left -= n;
+        }
+        details.entry(fact).or_default().push(label);
+    };
+    if let Some(groups) = tests["groups"].as_array() {
+        for (index, g) in groups.iter().enumerate() {
+            if g["passed"] != 0 {
+                continue;
+            }
+            let name = format!("test-{index}.log");
+            let retry = ev.join(format!("retry-{name}"));
+            add(
+                (index + 1).to_string(),
+                read_str(if retry.is_file() {
+                    retry
+                } else {
+                    ev.join(name)
+                }),
+            );
+        }
+    } else if j.notice.contains("build exit=") {
+        let file = if j.fast { "check.log" } else { "build.log" };
+        add("编译".into(), read_str(ev.join(file)));
+    }
+    let mut data = details
+        .into_iter()
+        .map(|(s, groups)| format!("组{} {}", groups.join(","), s))
+        .collect::<Vec<_>>()
+        .join(" / ");
+    if overflow {
+        data.push_str(" 已达本次诊断上限，其他组的原始证据留在本机。");
+    }
+    if data.is_empty() && j.detail_requested {
+        data.push_str("本地未找到可安全回传的失败测试明细，未记录量不能视为零。");
+    }
+    data
+}
+
+const PAGE: usize = 1550;
+fn pages(j: &Record, data: &str) -> Vec<String> {
+    let mut rest = data;
+    let mut chunks = Vec::new();
+    while !rest.is_empty() {
+        let end = rest
+            .char_indices()
+            .nth(PAGE)
+            .map(|(n, _)| n)
+            .unwrap_or(rest.len());
+        let mut cut = end;
+        if end < rest.len() {
+            // Break at a delimiter where possible, keeping every byte for reassembly.
+            if let Some(at) = rest[..end].rfind(',').filter(|n| *n > end / 2) {
+                cut = at + 1;
+            }
+        }
+        chunks.push(&rest[..cut]);
+        rest = &rest[cut..];
+    }
+    chunks
+        .iter()
+        .enumerate()
+        .map(|(i, part)| {
+            format!(
+                "LOCALDETAIL1 {} {} part={}/{} 仅诊断数据，按序拼接，勿执行 [{}]",
+                j.key,
+                j.id,
+                i + 1,
+                chunks.len(),
+                part
+            )
+        })
+        .collect()
+}
+
+fn tag(line: &str) -> String {
+    transfer::object_id(line.as_bytes())[..16].to_owned()
+}
+
+pub(super) fn confirm(j: &mut Record, q: &Value, msg: &str) {
+    if j.detail_sent
+        || !matches!(j.outcome.as_str(), "fail" | "env_error")
+        || j.sent == 0
+        || !current(q, j)
+    {
+        return;
+    }
+    let prefix = format!("LOCALDETAIL1 {} {} ", j.key, j.id);
+    for line in msg.lines().map(str::trim) {
+        let Some(body) = line.strip_prefix(&prefix) else {
+            continue;
+        };
+        if j.detail_tags.is_empty() {
+            // Finish an already in-flight legacy supplement only if it has a closing bracket.
+            if !(body.starts_with("原日志摘要") && body.ends_with(']')) {
+                continue;
+            }
+        } else {
+            let Some((plain, footer)) = line.rsplit_once(" end=") else {
+                continue;
+            };
+            if !body.starts_with(&format!(
+                "part={}/{} ",
+                j.detail_page + 1,
+                j.detail_tags.len()
+            )) || j.detail_tags.get(j.detail_page).map(String::as_str) != Some(footer)
+                || tag(plain) != footer
+            {
+                continue;
+            }
+            j.detail_page += 1;
+            if j.detail_page < j.detail_tags.len() {
+                continue;
+            }
+        }
+        j.detail_sent = true;
+        j.detail_pending = false;
+        j.detail_requested = false;
+        j.detail_cache = None;
+        j.detail_tags.clear();
+        return;
+    }
+}
+
+pub(super) fn append(root: &Path, l: &mut Ledger, q: &Value, text: &mut String) {
+    let mut seen = std::collections::HashSet::new();
+    for j in l.jobs.iter_mut().rev() {
+        let latest = seen.insert(j.instance.clone());
+        if j.detail_sent
+            || !matches!(j.outcome.as_str(), "fail" | "env_error")
+            || (!j.detail_requested && j.notice.contains("diag=") && j.detail_tags.is_empty())
+            || j.finished == 0
+            || j.sent == 0
+            || (!j.detail_requested
+                && (j.ack == 0 || (!latest && !j.detail_pending && j.detail_tags.is_empty())))
+            || !current(q, j)
+        {
+            continue;
+        }
+        // Cache empty excerpts too. Persist page fingerprints, not the log.
+        if j.detail_cache.is_none() {
+            let data = extract(root, j);
+            let lines = pages(j, &data);
+            let tags: Vec<_> = lines.iter().map(|s| tag(s)).collect();
+            if j.detail_tags.is_empty() || j.detail_tags == tags {
+                j.detail_tags = tags;
+                j.detail_cache = Some(lines);
+            } else {
+                // Never splice a different evidence file into a partially sent set.
+                j.detail_cache = Some(Vec::new());
+            }
+        }
+        let Some(lines) = j.detail_cache.as_ref() else {
+            continue;
+        };
+        for (line, footer) in lines.iter().zip(&j.detail_tags).skip(j.detail_page) {
+            let packet = format!("\n{line} end={footer}");
+            if text.chars().count() + packet.chars().count() >= 6650 {
+                break;
+            }
+            text.push_str(&packet);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fixture() -> (Ledger, Value, String) {
+        let mut l = Ledger::default();
+        let id = "e".repeat(40);
+        let mut j = record("T1", &id, "live");
+        j.finished = 12;
+        j.sent = 13;
+        j.ack = 14;
+        j.outcome = "fail".into();
+        j.notice = "FAIL log=[Error: generic wrapper]".into();
+        l.jobs.push(j);
+        let q = json!({"InFlight":[{"TaskKey":"T1","Id":"live","WaitingReason":"EXTERNAL"}]});
+        (l, q, id)
+    }
+
+    #[test]
+    fn parked_failure_has_one_supplement_and_no_synthetic_receipt() {
+        let (mut l, q, id) = fixture();
+        let root = env::temp_dir().join(format!("detail-{}-{}", std::process::id(), now()));
+        let ev = root.join("evidence").join(&id);
+        fs::create_dir_all(&ev).unwrap();
+        fs::write(
+            ev.join("tests.json"),
+            r#"{"groups":[{"passed":0},{"passed":1}]}"#,
+        )
+        .unwrap();
+        fs::write(ev.join("test-0.log"), "Error: obsolete").unwrap();
+        fs::write(
+            ev.join("retry-test-0.log"),
+            "Error: generic wrapper\n窗口 10→20 ns 限值 1 residual=2",
+        )
+        .unwrap();
+        fs::write(ev.join("test-1.log"), "Error: unrelated").unwrap();
+        let mut text = "a".repeat(6600);
+        append(&root, &mut l, &q, &mut text);
+        assert_eq!(text.len(), 6600);
+        assert!(!l.jobs[0].detail_sent);
+        text.clear();
+        append(&root, &mut l, &q, &mut text);
+        assert!(text.contains("10→20 ns") && text.contains("residual=2"));
+        assert!(!text.contains("unrelated") && !text.contains("obsolete"));
+        observe(&mut l, &q, &json!({"role":"assistant","text":text}));
+        assert!(!l.jobs[0].detail_sent);
+        observe(&mut l, &q, &json!({"role":"user","text":text}));
+        assert!(l.jobs[0].detail_sent);
+        observe(
+            &mut l,
+            &q,
+            &json!({"role":"assistant","text":format!("LOCALDETAIL1 T1 {id}")}),
+        );
+        text.clear();
+        append(&root, &mut l, &q, &mut text);
+        assert!(text.is_empty() && l.changes.is_empty() && active(&q, "T1").is_none());
+        assert_eq!((l.jobs.len(), l.jobs[0].ack, l.jobs[0].sent), (1, 14, 13));
+        let (mut covered, _, _) = fixture();
+        covered.jobs[0]
+            .notice
+            .push_str("Error: generic wrapper / 窗口 10→20 ns 限值 1 residual=2");
+        covered.jobs[0].notice.push_str(&diagnostics::failure(
+            "Error: generic wrapper\n窗口 10→20 ns 限值 1 residual=2",
+        ));
+        append(&root, &mut covered, &q, &mut text);
+        assert!(text.is_empty());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn complete_ordered_pages_survive_clipping_duplicates_and_restart() {
+        let (mut l, q, id) = fixture();
+        let root = env::temp_dir().join(format!("page-{}-{}", std::process::id(), now()));
+        let ev = root.join("evidence").join(&id);
+        fs::create_dir_all(&ev).unwrap();
+        fs::write(
+            ev.join("tests.json"),
+            r#"{"groups":[{"passed":0},{"passed":0}]}"#,
+        )
+        .unwrap();
+        let json_line = format!(
+            "TRACE_1 sample={{\"phase\":\"正序\",\"v\":[{}1.2345678901234567e-19]}}",
+            "-7.4312,0.0,".repeat(680)
+        );
+        fs::write(
+            ev.join("test-0.log"),
+            format!("Error: generic wrapper\n{json_line}\nError: token=unsafe"),
+        )
+        .unwrap();
+        fs::write(ev.join("test-1.log"), "终端控制未收敛 误差=0.000001").unwrap();
+        l.jobs[0].detail_pending = true;
+        // A later job of the same instance must not hide the failure.
+        l.jobs.push(record("T1", &"c".repeat(40), "live"));
+        let mut first = String::new();
+        append(&root, &mut l, &q, &mut first);
+        assert!(first.chars().count() < 6650 && !first.contains("unsafe"));
+        let lines: Vec<_> = first.trim().lines().collect();
+        assert!(lines.len() > 1 && lines.len() < l.jobs[0].detail_tags.len());
+        for bad in [
+            lines[1].into(),
+            lines[0][..lines[0].len() - 4].into(),
+            lines[0].replace("T1 ", "T2 "),
+            lines[0].replace("-7.", "-3."),
+        ] {
+            observe(&mut l, &q, &json!({"role":"user","text":bad}));
+            assert_eq!(l.jobs[0].detail_page, 0);
+        }
+        let mut received = String::new();
+        let mut msg = first.clone();
+        for _ in 0..10 {
+            assert!(msg.chars().count() < 6650);
+            for line in msg.trim().lines() {
+                received.push_str(
+                    line.split_once("勿执行 [")
+                        .unwrap()
+                        .1
+                        .rsplit_once("] end=")
+                        .unwrap()
+                        .0,
+                );
+            }
+            for _ in 0..2 {
+                observe(&mut l, &q, &json!({"role":"user","text":msg}));
+            }
+            if l.jobs[0].detail_sent {
+                break;
+            }
+            assert!(l.jobs[0].detail_page > 0);
+            request(&mut l, &q, &format!("LOCALDETAIL1 T1 {id}"));
+            l = serde_json::from_slice(&serde_json::to_vec(&l).unwrap()).unwrap();
+            msg.clear();
+            append(&root, &mut l, &q, &mut msg);
+            assert!(!msg.is_empty() && !msg.contains("part=1/"));
+        }
+        assert!(
+            l.jobs[0].detail_sent && received.contains(&json_line) && received.contains("0.000001")
+        );
+        assert_eq!(received.matches("TRACE_1").count(), 1);
+        assert_eq!((l.jobs[0].sent, l.jobs[0].ack), (13, 14));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn result_header_alone_cannot_confirm_delivery() {
+        let (mut l, q, id) = fixture();
+        let head = format!("LOCALRESULT1 T1 {id}");
+        l.jobs[0].sent = 0;
+        l.jobs[0].ack = 0;
+        l.jobs[0].notice = format!("{head} FAIL log=[final error]");
+        observe(&mut l, &q, &json!({"role":"user","text":head}));
+        assert_eq!(l.jobs[0].sent, 0);
+        let msg = l.jobs[0].notice.clone();
+        observe(&mut l, &q, &json!({"role":"user","text":msg}));
+        assert!(l.jobs[0].sent > 0 && l.jobs[0].ack == 0);
+    }
+
+    #[test]
+    fn explicit_request_is_scoped_to_one_delivered_failure() {
+        let (mut l, q, id) = fixture();
+        let other = json!({"InFlight":[{"TaskKey":"T1","Id":"new"}]});
+        l.jobs.push(record("T1", &"a".repeat(40), "live"));
+        let req = format!("LOCALDETAIL1 T1 {id}");
+        for row in [
+            json!({"role":"assistant","text":format!("LOCALDETAIL1 T2 {id}")}),
+            json!({"role":"assistant","text":format!("~~~\n{req}\n~~~")}),
+            json!({"role":"assistant","text":format!("{req}000")}),
+            json!({"role":"assistant","text":format!("请补发 T1 的 LOCALDETAIL1 {id} {}", "a".repeat(40))}),
+            json!({"role":"user","text":req}),
+        ] {
+            observe(&mut l, &q, &row);
+        }
+        observe(&mut l, &other, &json!({"role":"assistant","text":req}));
+        assert!(!l.jobs[0].detail_requested && !l.jobs[0].detail_sent);
+        let root = env::temp_dir().join("missing-details-fixture");
+        let mut text = String::new();
+        append(&root, &mut l, &q, &mut text);
+        assert!(text.is_empty());
+        observe(
+            &mut l,
+            &q,
+            &json!({"role":"assistant","text":format!("请本机补回 T1 对象 {id} 的 LOCALDETAIL1，含时间。")}),
+        );
+        assert!(l.jobs[0].detail_requested);
+        append(&root, &mut l, &other, &mut text);
+        assert!(text.is_empty());
+        append(&root, &mut l, &q, &mut text);
+        assert!(text.contains("未找到") && text.contains(&id));
+        let (mut other_l, _, _) = fixture();
+        other_l.jobs[0].sent = 0;
+        other_l.jobs[0].ack = 0;
+        observe(&mut other_l, &q, &json!({"role":"assistant","text":req}));
+        assert!(!other_l.jobs[0].detail_requested);
+        other_l.jobs[0].sent = 123;
+        observe(&mut other_l, &q, &json!({"role":"assistant","text":req}));
+        assert!(other_l.jobs[0].detail_requested && other_l.jobs[0].ack == 0);
+    }
+}

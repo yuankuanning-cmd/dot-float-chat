@@ -104,8 +104,12 @@ namespace DotFloatChat
         {
             get
             {
+#if DOT_ISOLATED_TEST
+                return CenterTests.Data;
+#else
                 string appData = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
                 return Path.Combine(appData, "DotFloatChat");
+#endif
             }
         }
 

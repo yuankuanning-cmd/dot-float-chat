@@ -48,6 +48,7 @@ namespace DotFloatChat
 
     internal sealed class InFlightTask
     {
+        public string WaitingReason { get; set; }
         public string Id { get; set; }
         public string TaskKey { get; set; }
         public string Title { get; set; }
@@ -104,6 +105,8 @@ namespace DotFloatChat
         public int RemainingSecondsWhenPaused { get; set; }
         public int MaxParallel { get; set; }
         public int MaxRustHeavy { get; set; }
+        public Dictionary<string, object> ComputeSettings { get; set; }
+        public string ParallelReminder { get; set; }
         public List<InFlightTask> InFlight { get; set; }
         public List<string> CompletedTaskKeys { get; set; }
         public List<QueuedMessage> Items { get; set; }
@@ -131,6 +134,7 @@ namespace DotFloatChat
         private string _lastMirroredSignature = "";
 
         public event EventHandler Changed;
+        public event EventHandler Resumed;
 
         public static string QueueFilePath
         {
@@ -162,6 +166,22 @@ namespace DotFloatChat
             _data = LoadFromDisk();
             _history = LoadHistoryFromDisk();
             Sanitize();
+            // Earlier builds updated CompletedTaskKeys without closing the
+            // corresponding history entry. Don't edit older retries or infer a hash.
+            var processed = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            bool repaired = RepairResumedHistory(true);
+            foreach (var h in _history)
+            {
+                if (h == null) continue;
+                var header = Regex.Match(h.Text ?? "", @"^\s*\[TASK_ID\s*:\s*([A-Za-z0-9_.-]+)\s*\]", RegexOptions.IgnoreCase);
+                string key = header.Groups[1].Value;
+                if (!header.Success || !processed.Add(key) || h.Status != "running") continue;
+                if (!_data.CompletedTaskKeys.Exists(k => string.Equals(k, key, StringComparison.OrdinalIgnoreCase))) continue;
+                if (_data.InFlight.Exists(t => t != null && string.Equals(t.TaskKey, key, StringComparison.OrdinalIgnoreCase))) continue;
+                h.Status = "done";
+                repaired = true;
+            }
+            if (repaired) SaveHistoryToDisk();
         }
 
         public string SendMode
@@ -204,14 +224,137 @@ namespace DotFloatChat
             get { return _data.MaxRustHeavy; }
         }
 
+        // The compute host owns demand and progress. A stale or superseded
+        // request must not be forwarded with a later, unrelated queue item.
+        private static readonly Regex DemandLine = new Regex(@"(?m)^【本地接单】([0-9a-f]{40}) [^\r\n]*", RegexOptions.CultureInvariant);
+        private string lastDemand = "";
+        private static Dictionary<string,object> LiveCompute()
+        {
+            try
+            {
+                var file = new FileInfo(Path.Combine(AppConfig.DataDir, "auxiliary.json"));
+                if (file.Exists && file.Length <= 16384 && (DateTime.UtcNow-file.LastWriteTimeUtc).TotalSeconds <= 20)
+                    return new JavaScriptSerializer().Deserialize<Dictionary<string,object>>(File.ReadAllText(file.FullName, Encoding.UTF8));
+            }
+            catch { }
+            return null;
+        }
+
+        internal string PendingDemand()
+        {
+            return DemandLine.Match(ParallelReminder).Value;
+        }
+
+        internal void ReminderSent(string reminder)
+        {
+            Match sent = DemandLine.Match(reminder ?? "");
+            if (sent.Success) lastDemand = sent.Groups[1].Value;
+        }
+
+        public string ParallelReminder
+        {
+            get {
+                var reminder=(_data.ParallelReminder ?? "").Trim();
+                if (DemandLine.IsMatch(reminder))
+                {
+                    var snapshot = LiveCompute();
+                    object value, token, hold;
+                    var demand = snapshot != null && snapshot.TryGetValue("Demand", out value) ? value as Dictionary<string,object> : null;
+                    string pending = demand != null && demand.TryGetValue("pending", out token) ? token as string : "";
+                    bool paused = IsPaused || (_data.ComputeSettings != null && _data.ComputeSettings.TryGetValue("hold", out hold) && Object.Equals(hold,true));
+                    reminder = DemandLine.Replace(reminder, delegate(Match m) {
+                        return !paused && !String.IsNullOrEmpty(pending) && pending != lastDemand && pending == m.Groups[1].Value ? m.Value : "";
+                    }).Trim();
+                }
+                return _data.MaxParallel >= 6 || _data.ComputeSettings != null || reminder.Contains("【本机计算】") ? reminder : "";
+            }
+        }
+
         public bool IsParallelDagMode
         {
-            get { return _data.MaxParallel > 1; }
+            get { return _data.MaxParallel > 1 || _data.ComputeSettings != null; }
+        }
+
+        internal List<InFlightTask> CenterTasks()
+        {
+            return _data.InFlight.FindAll(delegate(InFlightTask t) { return t != null; });
+        }
+
+        internal Dictionary<string, object> ComputeOptions()
+        {
+            return _data.ComputeSettings == null ? null : new Dictionary<string,object>(_data.ComputeSettings);
+        }
+
+        // Persist both limits and the worker's view in a single atomic queue save.
+        internal void ConfigureCompute(Dictionary<string,object> options, int expectedParallel, int expectedHeavy)
+        {
+            if (MaxParallel != expectedParallel || MaxRustHeavy != expectedHeavy)
+                throw new InvalidOperationException("并发设置已变化，请重新载入。");
+            int parallel=Convert.ToInt32(options["parallel"]), heavy=Convert.ToInt32(options["heavy"]);
+            if (parallel<1 || parallel>8 || heavy<1 || heavy>parallel)
+                throw new ArgumentException("请核对云端并发与重编译数量。");
+            var previous=_data.ComputeSettings;
+            var reminder=_data.ParallelReminder;
+            try
+            {
+                _data.MaxParallel=parallel;
+                _data.MaxRustHeavy=heavy;
+                _data.ComputeSettings=new Dictionary<string,object>(options);
+                if (!string.IsNullOrEmpty(reminder))
+                {
+                    _data.ParallelReminder=reminder
+                        .Replace("【磁盘巡检】云端重编译和链接合计"+expectedHeavy+"路。","【磁盘巡检】云端重编译和链接合计"+heavy+"路。")
+                        .Replace("【本机计算】云端最多"+expectedParallel+"项，重编译和链接合计"+expectedHeavy+"路。",
+                                 "【本机计算】云端最多"+parallel+"项，重编译和链接合计"+heavy+"路。");
+                }
+                PersistQueue();
+            }
+            catch
+            {
+                _data.MaxParallel=expectedParallel; _data.MaxRustHeavy=expectedHeavy;
+                _data.ComputeSettings=previous; _data.ParallelReminder=reminder; throw;
+            }
+            var handler=Changed;
+            if (handler!=null) handler(this,EventArgs.Empty);
         }
 
         public int InFlightCount
         {
-            get { return _data.InFlight != null ? _data.InFlight.Count : 0; }
+            get { return _data.InFlight == null ? 0 : _data.InFlight.FindAll(IsRunning).Count; }
+        }
+
+        private static bool IsRunning(InFlightTask t)
+        {
+            return t != null && t.WaitingReason != "EXTERNAL";
+        }
+
+        // Waiting preserves the original receipt identity, scope and DAG edges.
+        private bool ApplyWaitChange(Dictionary<string, object> request)
+        {
+            object id, key, action;
+            if (_data.IsPaused || !IsParallelDagMode || request == null ||
+                !request.TryGetValue("Id", out id) || !request.TryGetValue("TaskKey", out key) ||
+                !request.TryGetValue("Action", out action) || string.IsNullOrWhiteSpace(id as string) ||
+                string.IsNullOrWhiteSpace(key as string)) return false;
+            InFlightTask job = _data.InFlight.Find(t => t != null && t.Id == id as string && t.TaskKey == key as string);
+            if (job == null || job.Legacy || job.Exclusive) return false;
+            if ((action as string) == "EXTERNAL" && IsRunning(job))
+            {
+                job.WaitingReason = "EXTERNAL";
+                return true;
+            }
+            if ((action as string) != "RESUME" || IsRunning(job) || InFlightCount >= _data.MaxParallel) return false;
+            int heavy = 0;
+            foreach (InFlightTask t in _data.InFlight)
+            {
+                if (!IsRunning(t)) continue;
+                if (t.Exclusive || (!string.IsNullOrWhiteSpace(job.WriteScope) &&
+                    string.Equals(job.WriteScope.Trim(), (t.WriteScope ?? "").Trim(), StringComparison.OrdinalIgnoreCase))) return false;
+                if (string.Equals(t.Lane, "rust-core", StringComparison.OrdinalIgnoreCase)) heavy++;
+            }
+            if (heavy >= _data.MaxRustHeavy && string.Equals(job.Lane, "rust-core", StringComparison.OrdinalIgnoreCase)) return false;
+            job.WaitingReason = "";
+            return true;
         }
 
         public int CompletedTaskCount
@@ -226,7 +369,7 @@ namespace DotFloatChat
             for (int i = 0; i < _data.InFlight.Count; i++)
             {
                 InFlightTask t = _data.InFlight[i];
-                if (t == null) continue;
+                if (!IsRunning(t)) continue;
                 string lbl = !string.IsNullOrEmpty(t.TaskKey) ? t.TaskKey : (!string.IsNullOrEmpty(t.Title) ? t.Title : t.Id);
                 if (lbl.Length > 24) lbl = lbl.Substring(0, 24);
                 keys.Add(lbl);
@@ -241,7 +384,7 @@ namespace DotFloatChat
             for (int i = 0; i < _data.InFlight.Count; i++)
             {
                 InFlightTask t = _data.InFlight[i];
-                if (t == null) continue;
+                if (!IsRunning(t)) continue;
                 copy.Add(new InFlightTask
                 {
                     Id = t.Id,
@@ -300,9 +443,9 @@ namespace DotFloatChat
                 return _data.Items[0];
             }
 
-            if (_data.InFlight.Count >= _data.MaxParallel)
+            if (InFlightCount >= _data.MaxParallel)
             {
-                holdReason = "并发槽满(" + _data.InFlight.Count + "/" + _data.MaxParallel + ")";
+                holdReason = "并发槽满(" + InFlightCount + "/" + _data.MaxParallel + ")";
                 return null;
             }
 
@@ -314,7 +457,7 @@ namespace DotFloatChat
                 InFlightTask t = _data.InFlight[i];
                 if (t == null) continue;
                 if (t.Exclusive) hasExclusiveInFlight = true;
-                if (string.Equals(t.Lane, "rust-core", StringComparison.OrdinalIgnoreCase)) rustHeavyInFlight++;
+                if (IsRunning(t) && string.Equals(t.Lane, "rust-core", StringComparison.OrdinalIgnoreCase)) rustHeavyInFlight++;
                 if (!string.IsNullOrWhiteSpace(t.WriteScope)) activeScopes.Add(t.WriteScope.Trim());
             }
 
@@ -340,6 +483,8 @@ namespace DotFloatChat
             {
                 QueuedMessage m = _data.Items[i];
                 if (m == null) continue;
+                if (!string.IsNullOrEmpty(m.TaskKey) && _data.InFlight.Exists(t => t != null &&
+                    string.Equals(t.TaskKey, m.TaskKey, StringComparison.OrdinalIgnoreCase))) continue;
 
                 if (m.Exclusive && _data.InFlight.Count > 0)
                 {
@@ -394,129 +539,50 @@ namespace DotFloatChat
 
         public string CompleteInFlightByReceipt(string commitHash, string explicitTaskKey, string replyText)
         {
-            if (_data.InFlight == null || _data.InFlight.Count == 0)
+            string want = (explicitTaskKey ?? "").Trim();
+            bool git = !string.IsNullOrEmpty(commitHash) && !commitHash.StartsWith("DONE:", StringComparison.OrdinalIgnoreCase);
+            int match = -1;
+            int eligible = 0;
+            int only = -1;
+            for (int i = 0; i < _data.InFlight.Count; ++i)
             {
-                if (!string.IsNullOrWhiteSpace(explicitTaskKey))
+                var t = _data.InFlight[i];
+                if (t == null) continue;
+                if (!IsRunning(t) && want.Length == 0) continue;
+                if (want.Length > 0)
                 {
-                    AddCompletedKeyInternal(explicitTaskKey);
-                    SaveAndNotify();
-                    return explicitTaskKey.Trim();
+                    // Never fall back from an explicit ID to some other task.
+                    if (!string.Equals(t.TaskKey, want, StringComparison.OrdinalIgnoreCase)) continue;
                 }
-                return "";
-            }
-
-            int matchIdx = -1;
-
-            // Tier 1: Exact explicit TASK_ID from PUSHED: <hash> | <files> | <TASK_ID>
-            if (!string.IsNullOrWhiteSpace(explicitTaskKey))
-            {
-                string want = explicitTaskKey.Trim();
-                for (int i = 0; i < _data.InFlight.Count; i++)
+                else
                 {
-                    if (_data.InFlight[i] != null && string.Equals(_data.InFlight[i].TaskKey, want, StringComparison.OrdinalIgnoreCase))
-                    {
-                        matchIdx = i;
-                        break;
-                    }
+                    // Anonymous git receipts belong to legacy jobs only. An
+                    // incomplete line from a named job cannot close its neighbour.
+                    if (git && !t.Legacy) continue;
+                    ++eligible;
+                    only = i;
+                    bool mentioned = CompletionReceipt.Mentions(replyText, t.TaskKey);
+                    if (!mentioned && t.MatchKeywords != null)
+                        mentioned = t.MatchKeywords.Exists(delegate(string kw) {
+                            return !string.IsNullOrWhiteSpace(kw) && kw.Trim().Length >= 2 &&
+                                (replyText ?? "").IndexOf(kw.Trim(), StringComparison.OrdinalIgnoreCase) >= 0;
+                        });
+                    if (!mentioned) continue;
                 }
+                if (match >= 0) return ""; // Ambiguous ID or legacy context.
+                match = i;
             }
-
-            // Tier 2: Exact TaskKey mention or MatchKeywords scoring in replyText (critical for legacy in-flight tasks!)
-            if (matchIdx < 0 && !string.IsNullOrWhiteSpace(replyText))
-            {
-                int bestScore = 0;
-                int bestIdx = -1;
-                bool tied = false;
-
-                for (int i = 0; i < _data.InFlight.Count; i++)
-                {
-                    InFlightTask t = _data.InFlight[i];
-                    if (t == null) continue;
-                    int score = 0;
-
-                    if (!string.IsNullOrWhiteSpace(t.TaskKey))
-                    {
-                        if (Regex.IsMatch(replyText, @"\b" + Regex.Escape(t.TaskKey.Trim()) + @"\b", RegexOptions.IgnoreCase))
-                        {
-                            score += 10;
-                        }
-                    }
-
-                    if (t.MatchKeywords != null)
-                    {
-                        for (int k = 0; k < t.MatchKeywords.Count; k++)
-                        {
-                            string kw = (t.MatchKeywords[k] ?? "").Trim();
-                            if (kw.Length >= 2 && replyText.IndexOf(kw, StringComparison.OrdinalIgnoreCase) >= 0)
-                            {
-                                score += 3;
-                            }
-                        }
-                    }
-
-                    if (score > bestScore)
-                    {
-                        bestScore = score;
-                        bestIdx = i;
-                        tied = false;
-                    }
-                    else if (score > 0 && score == bestScore)
-                    {
-                        tied = true;
-                    }
-                }
-
-                if (bestScore > 0 && !tied)
-                {
-                    matchIdx = bestIdx;
-                }
-            }
-
-            // Tier 3: FIFO fallback — prefer oldest Legacy task first, then oldest InFlight task overall
-            if (matchIdx < 0)
-            {
-                long oldestTicks = long.MaxValue;
-                for (int i = 0; i < _data.InFlight.Count; i++)
-                {
-                    InFlightTask t = _data.InFlight[i];
-                    if (t != null && t.Legacy && t.SentUtcTicks < oldestTicks)
-                    {
-                        oldestTicks = t.SentUtcTicks;
-                        matchIdx = i;
-                    }
-                }
-            }
-            if (matchIdx < 0)
-            {
-                long oldestTicks = long.MaxValue;
-                for (int i = 0; i < _data.InFlight.Count; i++)
-                {
-                    InFlightTask t = _data.InFlight[i];
-                    if (t != null && t.SentUtcTicks < oldestTicks)
-                    {
-                        oldestTicks = t.SentUtcTicks;
-                        matchIdx = i;
-                    }
-                }
-            }
-            if (matchIdx < 0) matchIdx = 0;
-
-            InFlightTask finished = _data.InFlight[matchIdx];
-            _data.InFlight.RemoveAt(matchIdx);
-            string completedKey = !string.IsNullOrWhiteSpace(finished.TaskKey)
-                ? finished.TaskKey.Trim()
-                : (!string.IsNullOrWhiteSpace(explicitTaskKey) ? explicitTaskKey.Trim() : finished.Id);
-
-            AddCompletedKeyInternal(completedKey);
-            if (!string.IsNullOrWhiteSpace(explicitTaskKey) && !string.Equals(explicitTaskKey.Trim(), completedKey, StringComparison.OrdinalIgnoreCase))
-            {
-                AddCompletedKeyInternal(explicitTaskKey.Trim());
-            }
-
-            // Also update matching history entry if found
-            UpdateHistoryByIdOrKey(finished.Id, completedKey, commitHash, "done");
+            if (match < 0 && want.Length == 0 && eligible == 1 && _data.InFlight.Count == 1)
+                match = only;
+            if (match < 0) return "";
+            var finished = _data.InFlight[match];
+            if (CompletionReceipt.ProgressOnly(replyText, finished.TaskKey, _data.InFlight)) return "";
+            string key = string.IsNullOrWhiteSpace(finished.TaskKey) ? finished.Id : finished.TaskKey.Trim();
+            _data.InFlight.RemoveAt(match);
+            AddCompletedKeyInternal(key);
+            UpdateHistoryByIdOrKey(finished.Id, key, commitHash, "done");
             SaveAndNotify();
-            return completedKey;
+            return key;
         }
 
         private void AddCompletedKeyInternal(string key)
@@ -553,18 +619,17 @@ namespace DotFloatChat
             }
             if (target == null && !string.IsNullOrEmpty(taskKey))
             {
-                for (int i = 0; i < Math.Min(30, _history.Count); i++)
+                // Only the task's own header can identify it. Other task
+                // bodies often contain the same key in their dependency list.
+                string header = @"^\s*\[TASK_ID\s*:\s*" + Regex.Escape(taskKey) + @"\s*\]";
+                foreach (var h in _history)
                 {
-                    SentHistoryEntry h = _history[i];
-                    if (h != null && string.IsNullOrEmpty(h.PushedCommit)
-                        && (h.Text ?? "").IndexOf(taskKey, StringComparison.OrdinalIgnoreCase) >= 0)
-                    {
-                        target = h;
-                        break;
-                    }
+                    if (h == null || !Regex.IsMatch(h.Text ?? "", header, RegexOptions.IgnoreCase)) continue;
+                    if (h.Status == "running" && string.IsNullOrEmpty(h.PushedCommit)) target = h;
+                    break;
                 }
             }
-            if (target == null) target = _history[0];
+            if (target == null) return;
             bool changed = false;
             if (!string.IsNullOrEmpty(pushedCommit) && !string.Equals(target.PushedCommit, pushedCommit, StringComparison.Ordinal))
             {
@@ -767,14 +832,21 @@ namespace DotFloatChat
 
         public string GetLatestPushedCommit()
         {
-            for (int i = 0; i < _history.Count; i++)
+            // Dispatch order differs from completion order for parallel tasks.
+            // Existing history stores elapsed seconds, not a receipt timestamp.
+            string latest = "";
+            long newest = long.MinValue;
+            foreach (var entry in _history)
             {
-                if (_history[i] != null && !string.IsNullOrEmpty(_history[i].PushedCommit))
+                if (entry == null || string.IsNullOrEmpty(entry.PushedCommit)) continue;
+                long completed = entry.SentUtcTicks / TimeSpan.TicksPerSecond + Math.Max(0, entry.DurationSeconds);
+                if (completed > newest)
                 {
-                    return _history[i].PushedCommit;
+                    newest = completed;
+                    latest = entry.PushedCommit;
                 }
             }
-            return "";
+            return latest;
         }
 
         public HashSet<string> GetRecentPushedCommits(int maxCount)
@@ -953,6 +1025,10 @@ namespace DotFloatChat
                 obj["RemainBufferSeconds"] = remainBufferSec;
                 obj["LastReplySnippet"] = lastReplySnippet ?? "";
                 obj["LastPushedCommit"] = lastPushedCommit ?? "";
+                var snapshot = LiveCompute();
+                object progress;
+                if (snapshot != null && snapshot.TryGetValue("LastPartialPush", out progress))
+                    obj["LastPartialPush"] = progress;
                 obj["PushedCountToday"] = GetPushedCountToday();
                 obj["NeedsAttention"] = needsAttention;
                 obj["AttentionReason"] = attentionReason ?? "";
@@ -961,7 +1037,9 @@ namespace DotFloatChat
                 obj["ExpectsPush"] = expectsPush;
                 obj["MaxParallel"] = _data.MaxParallel;
                 obj["MaxRustHeavy"] = _data.MaxRustHeavy;
-                obj["InFlightCount"] = _data.InFlight != null ? _data.InFlight.Count : 0;
+                obj["InFlightCount"] = InFlightCount;
+                obj["WaitProtocol"] = 1;
+                obj["WaitingKeys"] = _data.InFlight.FindAll(t => t != null && !IsRunning(t)).ConvertAll(t => t.TaskKey);
                 obj["InFlightKeys"] = GetInFlightSummary();
                 obj["CompletedTaskCount"] = _data.CompletedTaskKeys != null ? _data.CompletedTaskKeys.Count : 0;
                 string holdWhy;
@@ -1039,8 +1117,8 @@ namespace DotFloatChat
                 string json = ser.Serialize(_history);
                 string tmp = HistoryFilePath + ".tmp";
                 File.WriteAllText(tmp, json, new UTF8Encoding(false));
-                if (File.Exists(HistoryFilePath)) File.Delete(HistoryFilePath);
-                File.Move(tmp, HistoryFilePath);
+                if (File.Exists(HistoryFilePath)) File.Replace(tmp, HistoryFilePath, null);
+                else File.Move(tmp, HistoryFilePath);
             }
             catch { }
         }
@@ -1116,6 +1194,31 @@ namespace DotFloatChat
             SaveAndNotify();
         }
 
+        // Older queue panels cleared only the pause flag. Never infer a
+        // completion or alter an older retry or a parked task on resume.
+        private bool RepairResumedHistory(bool fromPreviousSession)
+        {
+            if (_data.IsPaused || _history.Count==0) return false;
+            var latest=_history[0];
+            if (latest==null || String.IsNullOrEmpty(latest.Id) || !String.IsNullOrEmpty(latest.PushedCommit) ||
+                (latest.Status!="blocked" && latest.Status!="stalled") ||
+                !_data.InFlight.Exists(t=>t!=null && t.Id==latest.Id && IsRunning(t))) return false;
+            if (fromPreviousSession)
+            {
+                try
+                {
+                    var state=new JavaScriptSerializer().Deserialize<Dictionary<string,object>>(
+                        File.ReadAllText(OutboxFilePath,Encoding.UTF8));
+                    if (!Object.Equals(state["IsPaused"],false) || !Object.Equals(state["NeedsAttention"],false) ||
+                        !Object.Equals(state["LatestSentStatus"],latest.Status) || String.IsNullOrEmpty(latest.SentLocalTime) ||
+                        !Object.Equals(state["LatestSentTime"],latest.SentLocalTime)) return false;
+                }
+                catch {return false;}
+            }
+            latest.Status="running";
+            return true;
+        }
+
         public void SetPaused(bool paused)
         {
             if (_data.IsPaused == paused) return;
@@ -1148,6 +1251,9 @@ namespace DotFloatChat
                     _data.NextSendUtcTicks = 0;
                 }
                 _data.RemainingSecondsWhenPaused = 0;
+                if (RepairResumedHistory(false)) SaveHistoryToDisk();
+                EventHandler resumed = Resumed;
+                if (resumed != null) resumed(this, EventArgs.Empty);
             }
 
             SaveAndNotify();
@@ -1333,6 +1439,12 @@ namespace DotFloatChat
                         hasMetaUpdate = true;
                     }
                     object mrVal;
+                    object reminder;
+                    if (dict.TryGetValue("ParallelReminder", out reminder) && reminder is string)
+                    {
+                        _data.ParallelReminder = ((string)reminder).Trim();
+                        hasMetaUpdate = true;
+                    }
                     if (dict.TryGetValue("MaxRustHeavy", out mrVal) && mrVal is int)
                     {
                         int mr = (int)mrVal;
@@ -1341,6 +1453,9 @@ namespace DotFloatChat
                         _data.MaxRustHeavy = mr;
                         hasMetaUpdate = true;
                     }
+                    object wait;
+                    if (dict.TryGetValue("WaitChange", out wait) && ApplyWaitChange(wait as Dictionary<string, object>))
+                        hasMetaUpdate = true;
                     object repCompVal;
                     bool replaceCompleted = dict.TryGetValue("ReplaceCompleted", out repCompVal) && repCompVal is bool && (bool)repCompVal;
                     object compVal;
@@ -1363,6 +1478,7 @@ namespace DotFloatChat
                             {
                                 if (_data.InFlight[j] != null && string.Equals(_data.InFlight[j].TaskKey, ck, StringComparison.OrdinalIgnoreCase))
                                 {
+                                    UpdateHistoryByIdOrKey(_data.InFlight[j].Id, ck, "", "done");
                                     _data.InFlight.RemoveAt(j);
                                 }
                             }
@@ -1581,21 +1697,18 @@ namespace DotFloatChat
 
         public void SaveToDisk()
         {
-            try
-            {
+            try { PersistQueue(); } catch { }
+        }
+        private void PersistQueue()
+        {
                 Directory.CreateDirectory(AppConfig.DataDir);
                 JavaScriptSerializer ser = new JavaScriptSerializer();
                 ser.MaxJsonLength = 16 * 1024 * 1024;
                 string json = ser.Serialize(_data);
                 string tmp = QueueFilePath + ".tmp";
                 File.WriteAllText(tmp, json, Encoding.UTF8);
-                if (File.Exists(QueueFilePath))
-                {
-                    File.Delete(QueueFilePath);
-                }
-                File.Move(tmp, QueueFilePath);
-            }
-            catch { }
+                if (File.Exists(QueueFilePath)) File.Replace(tmp, QueueFilePath, null);
+                else File.Move(tmp, QueueFilePath);
         }
     }
 }

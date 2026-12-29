@@ -251,6 +251,60 @@ namespace DotFloatChat
         private const int BasePillHeight = 64;
         private const int BaseNotchWidth = 344;
         private const int BaseNotchHeight = 40; // includes soft bottom glow bleed
+        // Optional local status feed. Its producer owns the labels and counters.
+        internal sealed class ExtraLine
+        {
+            public string Title { get; set; }
+            public string Primary { get; set; }
+            public string Secondary { get; set; }
+            public string[] Details { get; set; }
+            public bool Busy { get; set; }
+        }
+        private ExtraLine _extraLine;
+        private bool _extraOpen;
+        private DateTime _extraPoll, _extraWrite;
+        private int ExtraCount
+        {
+            get { return _extraOpen && _extraLine != null && _extraLine.Details != null ? Math.Min(14, _extraLine.Details.Length) : 0; }
+        }
+        private int NotchHeight()
+        {
+            return BaseNotchHeight + (_extraLine == null ? 0 : 28 + 22 * ExtraCount + (ExtraCount>0?30:0));
+        }
+        private void RefreshExtraLine()
+        {
+            if (!UseNotchStyle) return;
+            DateTime now = DateTime.UtcNow;
+            if ((now - _extraPoll).TotalMilliseconds < 750) return;
+            _extraPoll = now;
+            try
+            {
+                FileInfo file = new FileInfo(Path.Combine(AppConfig.DataDir, "auxiliary.json"));
+                if (!file.Exists || (now - file.LastWriteTimeUtc).TotalSeconds > 30 || file.Length > 16384)
+                {
+                    _extraLine = null;
+                    _extraOpen = false;
+                    _extraWrite = DateTime.MinValue;
+                }
+                else if (file.LastWriteTimeUtc != _extraWrite)
+                {
+                    var ser = new System.Web.Script.Serialization.JavaScriptSerializer();
+                    ExtraLine row = ser.Deserialize<ExtraLine>(File.ReadAllText(file.FullName, Encoding.UTF8));
+                    if (row != null && !String.IsNullOrWhiteSpace(row.Title))
+                    {
+                        _extraLine = row;
+                        _extraWrite = file.LastWriteTimeUtc;
+                    }
+                }
+                ResizeNotch();
+            }
+            catch (Exception) { /* Leave the last intact frame during a file swap. */ }
+        }
+        private void ResizeNotch()
+        {
+            int next = ScaleSize(NotchHeight());
+            if (_notchH != next) { _notchH = next; Height = next; }
+        }
 
         private readonly AppConfig _config;
         private readonly ContextMenuStrip _menu;
@@ -282,6 +336,7 @@ namespace DotFloatChat
         private float _dpiScale = 1.0f;
 
         public event EventHandler OrbClicked;
+        public event Action OpenSettings,OpenTasks;
         public event EventHandler OrbHoverExpand;
         public event EventHandler OrbDragExpand;
         public event EventHandler OrbMiddleClicked;
@@ -365,7 +420,7 @@ namespace DotFloatChat
             Screen scr = Screen.FromPoint(new Point(Left + Math.Max(1, Width) / 2, Top + Math.Max(1, Height) / 2));
             Rectangle wa = scr.WorkingArea;
             _notchW = Math.Min(ScaleSize(BaseNotchWidth), Math.Max(ScaleSize(220), wa.Width - ScaleSize(24)));
-            _notchH = Math.Max(26, ScaleSize(BaseNotchHeight));
+            _notchH = Math.Max(26, ScaleSize(NotchHeight()));
             ApplyStyleDimensions();
             if (_hoverCard != null) _hoverCard.UpdateDpiScale(_dpiScale);
         }
@@ -486,6 +541,7 @@ namespace DotFloatChat
         public void UpdateStatus(OrbStatusSnapshot snap)
         {
             _status = snap ?? new OrbStatusSnapshot();
+            RefreshExtraLine();
             if (_hoverCard != null)
             {
                 _hoverCard.UpdateSnapshot(_status);
@@ -1023,7 +1079,16 @@ namespace DotFloatChat
                 }
 
                 // 3. Content Layout inside the notch
-                float cy = (bodyH - ScaleSize(2)) / 2f;
+                int count = _extraLine == null ? 1 : 2;
+                for (int rowIndex = 0; rowIndex < count; rowIndex++)
+                {
+                bool second = rowIndex == 1;
+                float cy = count == 1 ? (bodyH - ScaleSize(2)) / 2f : ScaleSize(15 + rowIndex * 28);
+                if (second)
+                {
+                    using (Pen sep = new Pen(Color.FromArgb(33, 205, 230, 250)))
+                        g.DrawLine(sep, bodyRect.Left + ScaleSize(13), ScaleSize(29), bodyRect.Right - ScaleSize(13), ScaleSize(29));
+                }
                 float leftX = bodyRect.X + ScaleSize(14);
 
                 // 3a. Left animated orbital status indicator
@@ -1033,7 +1098,7 @@ namespace DotFloatChat
                 {
                     g.FillEllipse(halo, indRect.X - 3f, indRect.Y - 3f, indRect.Width + 6f, indRect.Height + 6f);
                 }
-                if (_status.Mode == OrbVisualMode.Busy)
+                if (second ? _extraLine.Busy : _status.Mode == OrbVisualMode.Busy)
                 {
                     float startDeg = (float)(_pulseAngle * 180.0 / Math.PI) % 360f;
                     using (Pen pTrack = new Pen(Color.FromArgb(55, accent.R, accent.G, accent.B), 1.8f))
@@ -1063,7 +1128,13 @@ namespace DotFloatChat
                 string rightPillText;
                 Color pillFill;
                 Color pillTextColor;
-                if (!string.IsNullOrEmpty(_flashText))
+                if (second)
+                {
+                    rightPillText = _extraLine.Primary ?? "";
+                    pillFill = Color.FromArgb(46, accent.R, accent.G, accent.B);
+                    pillTextColor = Color.FromArgb(232, 242, 252);
+                }
+                else if (!string.IsNullOrEmpty(_flashText))
                 {
                     rightPillText = _flashText == "✓" ? "✓ 已完工" : (_flashText == "+1" ? "+1 已入队" : _flashText);
                     pillFill = Color.FromArgb(85, _flashColor.R, _flashColor.G, _flashColor.B);
@@ -1102,9 +1173,9 @@ namespace DotFloatChat
                     rightSectionLeft = px - ScaleSize(6);
 
                     // Compact today-pushed badge if > 0
-                    if (_status.PushedToday > 0 && string.IsNullOrEmpty(_flashText))
+                    if (second ? !string.IsNullOrEmpty(_extraLine.Secondary) : (_status.PushedToday > 0 && string.IsNullOrEmpty(_flashText)))
                     {
-                        string pToday = "✓" + _status.PushedToday;
+                        string pToday = second ? _extraLine.Secondary : "✓" + _status.PushedToday;
                         SizeF ts2 = g.MeasureString(pToday, pillFont);
                         float pw2 = ts2.Width + ScaleSize(8);
                         float px2 = rightSectionLeft - pw2;
@@ -1135,7 +1206,7 @@ namespace DotFloatChat
                 float textX = indRect.Right + ScaleSize(9);
                 float textW = Math.Max(ScaleSize(40), rightSectionLeft - ScaleSize(8) - textX);
                 RectangleF statusRect = new RectangleF(textX, cy - ScaleSize(10), textW, ScaleSize(20));
-                string displayStatus = _status.StatusLine ?? "Dot 空闲";
+                string displayStatus = second ? _extraLine.Title : (_status.StatusLine ?? "Dot 空闲");
                 using (Font stFont = new Font("Microsoft YaHei UI", ScaleSize(12), FontStyle.Regular, GraphicsUnit.Pixel))
                 using (SolidBrush stBrush = new SolidBrush(Color.FromArgb(236, 242, 250)))
                 using (StringFormat sf = new StringFormat())
@@ -1144,7 +1215,38 @@ namespace DotFloatChat
                     sf.LineAlignment = StringAlignment.Center;
                     sf.Trimming = StringTrimming.EllipsisCharacter;
                     sf.FormatFlags = StringFormatFlags.NoWrap;
-                    g.DrawString(displayStatus, stFont, stBrush, statusRect, sf);
+                    if (second)
+                    {
+                        float required = g.MeasureString(displayStatus, stFont).Width;
+                        float ratio = Math.Max(0.84f, Math.Min(1f, textW / Math.Max(1f, required)));
+                        GraphicsState saved = g.Save();
+                        g.TranslateTransform(textX, 0f);
+                        g.ScaleTransform(ratio, 1f);
+                        g.DrawString(displayStatus, stFont, stBrush, new RectangleF(0, statusRect.Y, textW / ratio, statusRect.Height), sf);
+                        g.Restore(saved);
+                    }
+                    else g.DrawString(displayStatus, stFont, stBrush, statusRect, sf);
+                }
+                }
+                if (ExtraCount > 0)
+                {
+                    using (Pen sep = new Pen(Color.FromArgb(38, 205, 230, 250)))
+                    using (Font f = new Font("Microsoft YaHei UI", ScaleSize(11), FontStyle.Regular, GraphicsUnit.Pixel))
+                    using (SolidBrush fg = new SolidBrush(Color.FromArgb(218, 235, 247)))
+                    using (StringFormat fmt = new StringFormat { LineAlignment = StringAlignment.Center,
+                        Trimming = StringTrimming.EllipsisCharacter, FormatFlags = StringFormatFlags.NoWrap })
+                    {
+                        g.DrawLine(sep, bodyRect.Left + ScaleSize(13), ScaleSize(57), bodyRect.Right - ScaleSize(13), ScaleSize(57));
+                        for (int i = 0; i < ExtraCount; i++)
+                            g.DrawString(_extraLine.Details[i] ?? "", f, fg, new RectangleF(bodyRect.Left + ScaleSize(14),
+                                ScaleSize(58 + 22 * i), bodyRect.Width - ScaleSize(28), ScaleSize(22)), fmt);
+                        float foot=ScaleSize(59+22*ExtraCount);
+                        g.DrawLine(sep,bodyRect.Left+ScaleSize(13),foot,bodyRect.Right-ScaleSize(13),foot);
+                        fmt.Alignment=StringAlignment.Center;
+                        fg.Color=Color.FromArgb(97,231,207);
+                        g.DrawString("任务中心",f,fg,new RectangleF(0,foot,Width/2f,ScaleSize(28)),fmt);
+                        g.DrawString("设置",f,fg,new RectangleF(Width/2f,foot,Width/2f,ScaleSize(28)),fmt);
+                    }
                 }
             }
             return bmp;
@@ -1599,6 +1701,18 @@ namespace DotFloatChat
             }
             else
             {
+                if (UseNotchStyle && _extraLine != null && e.Y >= ScaleSize(29))
+                {
+                    if (ExtraCount>0 && e.Y>=ScaleSize(59+22*ExtraCount)){
+                        Action open=e.X<Width/2 ? OpenTasks:OpenSettings;
+                        if(open!=null)open();
+                        return;
+                    }
+                    _extraOpen = !_extraOpen;
+                    ResizeNotch();
+                    RedrawLayeredOrb();
+                    return;
+                }
                 EventHandler handler = OrbClicked;
                 if (handler != null)
                 {

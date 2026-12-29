@@ -54,6 +54,9 @@ namespace DotFloatChat
 
         private static string PrepareRuntimeDirectory()
         {
+#if DOT_ISOLATED_TEST
+            return CenterTests.Data;
+#else
             string[] candidates = new string[]
             {
                 Path.Combine(
@@ -79,6 +82,7 @@ namespace DotFloatChat
             }
 
             return AppDomain.CurrentDomain.BaseDirectory;
+#endif
         }
 
         private static void ExtractResourceIfNeeded(string resourceName, string targetPath)

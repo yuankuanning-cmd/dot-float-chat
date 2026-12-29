@@ -1,0 +1,7 @@
+/target
+*.exe
+*.pdb
+/out
+/profiles/stafsim.conf
+/profiles/*.local.conf
+/ui/target/

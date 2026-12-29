@@ -12,6 +12,8 @@ namespace DotFloatChat
         Home,
         Url,
         Queue,
+        Settings,
+        Activity,
         Lock,
         Pin,
         Opacity,
@@ -163,6 +165,19 @@ namespace DotFloatChat
 
                 switch (Kind)
                 {
+                    case IconKind.Settings:
+                        float radius=Width*0.21f;
+                        g.DrawEllipse(pen,cx-radius,cy-radius,2*radius,2*radius);
+                        g.DrawEllipse(pen,cx-radius*.35f,cy-radius*.35f,radius*.7f,radius*.7f);
+                        for(int n=0;n<8;n++){
+                            double a=n*System.Math.PI/4;
+                            float dx=radius*(float)System.Math.Cos(a),dy=radius*(float)System.Math.Sin(a);
+                            g.DrawLine(pen,cx+dx,cy+dy,cx+dx*1.34f,cy+dy*1.34f);
+                        }
+                        break;
+                    case IconKind.Activity:
+                        g.DrawLines(pen,new[]{new PointF(cx-7,cy),new PointF(cx-4,cy),new PointF(cx-2,cy-5),new PointF(cx+1,cy+5),new PointF(cx+4,cy-2),new PointF(cx+5,cy),new PointF(cx+7,cy)});
+                        break;
                     case IconKind.Back:
                         g.DrawLine(pen, cx + 4f, cy, cx - 4f, cy);
                         g.DrawLine(pen, cx - 4f, cy, cx - 0.5f, cy - 3.5f);

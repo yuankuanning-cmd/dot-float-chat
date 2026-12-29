@@ -14,7 +14,7 @@ using Microsoft.Web.WebView2.WinForms;
 
 namespace DotFloatChat
 {
-    internal sealed class ChatForm : Form
+    internal sealed partial class ChatForm : Form
     {
         private const int HotkeyToggleId = 0x444F;    // Toggle show/collapse
         private const int HotkeyQuickSendId = 0x4451; // Clipboard -> Dot input
@@ -79,34 +79,8 @@ namespace DotFloatChat
         private WebView2 _webView;
 
         // Menu items synced with state
-        private ToolStripMenuItem _miTopMost;
-        private ToolStripMenuItem _miLockExpanded;
-        private ToolStripMenuItem _miAutoHideHeader;
-        private ToolStripMenuItem _miAutoEdgeHide;
-        private ToolStripMenuItem _miStyleNotch;
-        private ToolStripMenuItem _miStylePill;
-        private ToolStripMenuItem _miStyleOrb;
-        private ToolStripMenuItem _miDimUnfocused;
-        private ToolStripMenuItem _miHideFullscreen;
-        private ToolStripMenuItem _miUnreadPulse;
-        private ToolStripMenuItem _miCompactCss;
-        private ToolStripMenuItem _miEdgeSnap;
-        private ToolStripMenuItem _miRememberUrl;
-        private ToolStripMenuItem _miAutoStart;
-        private ToolStripMenuItem _miOpacityRoot;
-        private ToolStripMenuItem _miZoomRoot;
         private ToolStripMenuItem _miPauseResume;
         private ToolStripMenuItem _miSendNextNow;
-        private ToolStripMenuItem _miToggleMode;
-        private ToolStripMenuItem _miSmartPeek;
-        private ToolStripMenuItem _miFastTrack;
-        private ToolStripMenuItem _miAutoContinue;
-        private ToolStripMenuItem _miStrictGate;
-        private ToolStripMenuItem _miAutoPauseBlocked;
-        private ToolStripMenuItem _miAutoWrapUp;
-        private ToolStripMenuItem _miPreventSleep;
-        private ToolStripMenuItem _miMaxAutoContinueRoot;
-        private ToolStripMenuItem _miChatMirror;
 
         private bool _isExiting;
         private bool _shownTrayTipOnce;
@@ -141,6 +115,8 @@ namespace DotFloatChat
         private string _dotBusyDetail = "";
         private bool _isQueueSending;
         private string _sendingMessageId;
+        private string _sendAttemptId;
+        private DateTime _draftBlockedSinceUtc = DateTime.MinValue;
         private DateTime _sendStartedUtc = DateTime.MinValue;
         private bool _waitingForDotReply;
         private bool _sawBusyAfterSend;
@@ -172,6 +148,22 @@ namespace DotFloatChat
         private string _lastAutoPromptSent = "";
         private DateTime _autoContinuePostponeUntilUtc = DateTime.MinValue;
         private DateTime _pageReconnectSinceUtc = DateTime.MinValue;
+        private readonly ReceiptReview _receiptReview = new ReceiptReview();
+        private bool _sendingReceiptReview;
+        private bool _sendingDemand;
+        private DateTime _lastResourceReminderUtc = DateTime.UtcNow;
+        private string _sentReminder = "";
+        private string _outgoingQueueText;
+        private readonly HashSet<string> _forwardedResults = new HashSet<string>(StringComparer.Ordinal);
+        private static readonly Regex LocalResultHeader = new Regex(
+            @"(?m)^(LOCAL(?:RESULT|READY|DETAIL)1 [A-Z0-9_]{1,40} [0-9a-f]{40}(?: part=[0-9]+/[0-9]+)?) ", RegexOptions.CultureInvariant);
+
+        private bool ContainsUnsentResults(string reminder)
+        {
+            foreach (Match m in LocalResultHeader.Matches(reminder ?? ""))
+                if (!_forwardedResults.Contains(m.Groups[1].Value)) return true;
+            return false;
+        }
         private readonly HashSet<string> _seenPushedCommits = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
         public ChatForm(AppConfig config, uint wakeUpMessage)
@@ -202,6 +194,7 @@ namespace DotFloatChat
             _queueStore.ResumeAfterRestart();
             _queueStore.IngestInbox();
             _queueStore.Changed += OnQueueStoreChanged;
+            _queueStore.Resumed += OnQueueResumed;
 
             foreach (string seenHash in _queueStore.GetRecentPushedCommits(120))
             {
@@ -209,7 +202,7 @@ namespace DotFloatChat
             }
             _lastPushedCommit = _queueStore.GetLatestPushedCommit();
 
-            if (_queueStore.HasRecentUnpushedRunningTask(18))
+            if (_queueStore.InFlightCount > 0 || _queueStore.HasRecentUnpushedRunningTask(18))
             {
                 SentHistoryEntry latestRun = _queueStore.GetLatestSentHistory();
                 _waitingForDotReply = true;
@@ -465,6 +458,7 @@ namespace DotFloatChat
             _btnPanel.Controls.Add(_btnHome);
             _btnPanel.Controls.Add(_btnUrl);
             _btnPanel.Controls.Add(_btnQueue);
+            _btnPanel.Controls.Add(MakeTitleButton(IconKind.Activity,"任务中心",delegate{ShowTasks();}));
 
             Panel divider = new Panel();
             divider.Size = new Size(1, S(14));
@@ -475,6 +469,7 @@ namespace DotFloatChat
             _btnPanel.Controls.Add(_btnLock);
             _btnPanel.Controls.Add(_btnPin);
             _btnPanel.Controls.Add(_btnOpacity);
+            _btnPanel.Controls.Add(MakeTitleButton(IconKind.Settings,"设置 (Ctrl+,)",delegate{ShowPreferences(-1);}));
             _btnPanel.Controls.Add(_btnCollapse);
             _btnPanel.Controls.Add(_btnClose);
 
@@ -638,6 +633,8 @@ namespace DotFloatChat
         private TitleBarButton MakeTitleButton(IconKind kind, string tip, EventHandler onClick)
         {
             TitleBarButton btn = new TitleBarButton(kind);
+            btn.AccessibleName=tip;
+            btn.Name="btn"+kind.ToString();
             btn.Size = new Size(S(24), S(24));
             btn.Margin = new Padding(S(1), 0, 0, 0);
             btn.Click += onClick;
@@ -685,13 +682,6 @@ namespace DotFloatChat
                 SetQueuePanelVisible(true);
             };
 
-            ToolStripMenuItem miHistory = new ToolStripMenuItem("查看已发历史");
-            miHistory.Click += delegate
-            {
-                ExpandChatWindow(true, false, false);
-                SetQueuePanelVisible(true);
-                if (_queuePanel != null) _queuePanel.SwitchToHistoryTab();
-            };
 
             _miPauseResume = new ToolStripMenuItem("暂停队列发送");
             _miPauseResume.Click += delegate { ToggleQueuePaused(); };
@@ -703,286 +693,12 @@ namespace DotFloatChat
                 if (head != null) OnQueueSendNowRequested(head.Id);
             };
 
-            _miToggleMode = new ToolStripMenuItem("切换发送模式（智能/定时）");
-            _miToggleMode.Click += delegate
-            {
-                _queueStore.SetSendMode(_queueStore.IsSmartMode ? "interval" : "smart");
-            };
 
-            ToolStripMenuItem miHome = new ToolStripMenuItem("打开 Dot 首页");
-            miHome.Click += OnHomeClick;
+            ToolStripMenuItem miSettings = new ToolStripMenuItem("设置     Ctrl+,");
+            miSettings.Click += delegate { ShowPreferences(-1); };
+            ToolStripMenuItem miTasks = new ToolStripMenuItem("任务中心");
+            miTasks.Click += delegate { ShowTasks(); };
 
-            _miLockExpanded = new ToolStripMenuItem("临时锁定展开（靠边不自动收起）");
-            _miLockExpanded.Checked = _lockExpanded;
-            _miLockExpanded.Click += delegate { ToggleLockExpanded(); };
-
-            _miTopMost = new ToolStripMenuItem("始终置顶");
-            _miTopMost.Checked = _config.AlwaysOnTop;
-            _miTopMost.Click += delegate { ToggleAlwaysOnTop(); };
-
-            // Edge appearance submenu
-            ToolStripMenuItem miOrbStyleRoot = new ToolStripMenuItem("悬浮态样式");
-            StyleSubMenu(miOrbStyleRoot);
-            _miStyleNotch = new ToolStripMenuItem("顶部居中灵动刘海（永远置顶）");
-            _miStyleNotch.Click += delegate { SetOrbStyle("notch"); };
-            _miStylePill = new ToolStripMenuItem("极细贴边胶囊（超低存在感）");
-            _miStylePill.Click += delegate { SetOrbStyle("pill"); };
-            _miStyleOrb = new ToolStripMenuItem("柔和渐变圆球");
-            _miStyleOrb.Click += delegate { SetOrbStyle("orb"); };
-            miOrbStyleRoot.DropDownItems.Add(_miStyleNotch);
-            miOrbStyleRoot.DropDownItems.Add(_miStylePill);
-            miOrbStyleRoot.DropDownItems.Add(_miStyleOrb);
-            SyncOrbStyleChecks();
-
-            // Behavior submenu
-            ToolStripMenuItem miBehaviorRoot = new ToolStripMenuItem("外观与隐身设置");
-            StyleSubMenu(miBehaviorRoot);
-
-            _miAutoHideHeader = new ToolStripMenuItem("顶部控制栏自动隐藏");
-            _miAutoHideHeader.Checked = _config.AutoHideHeader;
-            _miAutoHideHeader.Click += delegate
-            {
-                _config.AutoHideHeader = !_config.AutoHideHeader;
-                _miAutoHideHeader.Checked = _config.AutoHideHeader;
-                ApplyHeaderVisibilityMode();
-                _config.Save();
-            };
-
-            _miAutoEdgeHide = new ToolStripMenuItem("靠边自动折叠 / 悬停展开");
-            _miAutoEdgeHide.Checked = _config.AutoEdgeHide;
-            _miAutoEdgeHide.Click += delegate
-            {
-                _config.AutoEdgeHide = !_config.AutoEdgeHide;
-                _miAutoEdgeHide.Checked = _config.AutoEdgeHide;
-                _config.Save();
-            };
-
-            _miDimUnfocused = new ToolStripMenuItem("失焦自动降低存在感");
-            _miDimUnfocused.Checked = _config.DimWhenUnfocused;
-            _miDimUnfocused.Click += delegate
-            {
-                _config.DimWhenUnfocused = !_config.DimWhenUnfocused;
-                _miDimUnfocused.Checked = _config.DimWhenUnfocused;
-                if (!_config.DimWhenUnfocused)
-                {
-                    Opacity = _config.Opacity;
-                    _currentVisualOpacity = _config.Opacity;
-                }
-                _config.Save();
-            };
-
-            _miHideFullscreen = new ToolStripMenuItem("全屏应用时自动隐藏");
-            _miHideFullscreen.Checked = _config.HideInFullscreen;
-            _miHideFullscreen.Click += delegate
-            {
-                _config.HideInFullscreen = !_config.HideInFullscreen;
-                _miHideFullscreen.Checked = _config.HideInFullscreen;
-                if (!_config.HideInFullscreen && _hiddenForFullscreen && _isCollapsed && _orbForm != null)
-                {
-                    _hiddenForFullscreen = false;
-                    _orbForm.Show();
-                    _orbForm.EnsureTopMost();
-                }
-                _config.Save();
-            };
-
-            _miUnreadPulse = new ToolStripMenuItem("Dot 回复完成时静默呼吸灯");
-            _miUnreadPulse.Checked = _config.UnreadPulse;
-            _miUnreadPulse.Click += delegate
-            {
-                _config.UnreadPulse = !_config.UnreadPulse;
-                _miUnreadPulse.Checked = _config.UnreadPulse;
-                if (!_config.UnreadPulse && _orbForm != null) _orbForm.SetUnreadAlert(false);
-                _config.Save();
-            };
-
-            _miCompactCss = new ToolStripMenuItem("网页极简细滚动条美化");
-            _miCompactCss.Checked = _config.CompactCss;
-            _miCompactCss.Click += delegate
-            {
-                _config.CompactCss = !_config.CompactCss;
-                _miCompactCss.Checked = _config.CompactCss;
-                _config.Save();
-                ApplyCompactCssLive();
-            };
-
-            _miEdgeSnap = new ToolStripMenuItem("拖动悬浮球自动贴边");
-            _miEdgeSnap.Checked = _config.EdgeSnap;
-            _miEdgeSnap.Click += delegate
-            {
-                _config.EdgeSnap = !_config.EdgeSnap;
-                _miEdgeSnap.Checked = _config.EdgeSnap;
-                _config.Save();
-            };
-
-            _miSmartPeek = new ToolStripMenuItem("悬浮球半隐贴边（悬停滑出）");
-            _miSmartPeek.Checked = _config.OrbSmartPeek;
-            _miSmartPeek.Click += delegate
-            {
-                _config.OrbSmartPeek = !_config.OrbSmartPeek;
-                _miSmartPeek.Checked = _config.OrbSmartPeek;
-                _config.Save();
-                if (_orbForm != null) _orbForm.ApplySmartPeekSetting();
-            };
-
-            _miFastTrack = new ToolStripMenuItem("检测到完工回执 (DONE/PUSHED) 后 12s 加速发下一条");
-            _miFastTrack.Checked = _config.FastTrackOnPushed;
-            _miFastTrack.Click += delegate
-            {
-                _config.FastTrackOnPushed = !_config.FastTrackOnPushed;
-                _miFastTrack.Checked = _config.FastTrackOnPushed;
-                _config.Save();
-            };
-
-            _miAutoContinue = new ToolStripMenuItem("完工守门员：未见完工回执自动催更续跑");
-            _miAutoContinue.Checked = _config.AutoContinueUntilPushed;
-            _miAutoContinue.Click += delegate
-            {
-                _config.AutoContinueUntilPushed = !_config.AutoContinueUntilPushed;
-                _miAutoContinue.Checked = _config.AutoContinueUntilPushed;
-                _config.Save();
-            };
-
-            _miStrictGate = new ToolStripMenuItem("强完工门禁：未见回执绝不跳发下一条");
-            _miStrictGate.Checked = _config.StrictCompletionGate;
-            _miStrictGate.Click += delegate
-            {
-                _config.StrictCompletionGate = !_config.StrictCompletionGate;
-                _miStrictGate.Checked = _config.StrictCompletionGate;
-                _config.Save();
-            };
-
-            _miAutoPauseBlocked = new ToolStripMenuItem("遇到外部环境阻塞 (权限/脏文件/冲突) 自动暂停");
-            _miAutoPauseBlocked.Checked = _config.AutoPauseOnBlocked;
-            _miAutoPauseBlocked.Click += delegate
-            {
-                _config.AutoPauseOnBlocked = !_config.AutoPauseOnBlocked;
-                _miAutoPauseBlocked.Checked = _config.AutoPauseOnBlocked;
-                _config.Save();
-            };
-
-            _miAutoWrapUp = new ToolStripMenuItem("续跑达上限自动兜底收口 (不堵死后续队列)");
-            _miAutoWrapUp.Checked = _config.AutoWrapUpOnContinueCap;
-            _miAutoWrapUp.Click += delegate
-            {
-                _config.AutoWrapUpOnContinueCap = !_config.AutoWrapUpOnContinueCap;
-                _miAutoWrapUp.Checked = _config.AutoWrapUpOnContinueCap;
-                _config.Save();
-            };
-
-            _miPreventSleep = new ToolStripMenuItem("防系统休眠（队列运行时不断网，允许息屏）");
-            _miPreventSleep.Checked = _config.PreventSleepWhileQueued;
-            _miPreventSleep.Click += delegate
-            {
-                _config.PreventSleepWhileQueued = !_config.PreventSleepWhileQueued;
-                _miPreventSleep.Checked = _config.PreventSleepWhileQueued;
-                _config.Save();
-                if (!_config.PreventSleepWhileQueued)
-                {
-                    NativeMethods.SetPreventSystemSleep(false);
-                }
-            };
-
-            _miMaxAutoContinueRoot = new ToolStripMenuItem("单任务最大自动催更次数");
-            StyleSubMenu(_miMaxAutoContinueRoot);
-            int[] capLevels = new int[] { 3, 6, 10, 15 };
-            for (int i = 0; i < capLevels.Length; i++)
-            {
-                int cap = capLevels[i];
-                ToolStripMenuItem item = new ToolStripMenuItem(cap + " 次");
-                item.Tag = cap;
-                item.Click += delegate
-                {
-                    _config.MaxAutoContinuePerTask = cap;
-                    _config.Save();
-                    SyncMaxAutoContinueChecks();
-                };
-                _miMaxAutoContinueRoot.DropDownItems.Add(item);
-            }
-            SyncMaxAutoContinueChecks();
-
-            _miChatMirror = new ToolStripMenuItem("本地保存对话镜像日志 (仅存本机)");
-            _miChatMirror.Checked = _config.MirrorChatLog;
-            _miChatMirror.Click += delegate
-            {
-                _config.MirrorChatLog = !_config.MirrorChatLog;
-                _miChatMirror.Checked = _config.MirrorChatLog;
-                _config.Save();
-            };
-
-            miBehaviorRoot.DropDownItems.Add(_miAutoHideHeader);
-            miBehaviorRoot.DropDownItems.Add(_miAutoEdgeHide);
-            miBehaviorRoot.DropDownItems.Add(_miDimUnfocused);
-            miBehaviorRoot.DropDownItems.Add(_miHideFullscreen);
-            miBehaviorRoot.DropDownItems.Add(_miUnreadPulse);
-            miBehaviorRoot.DropDownItems.Add(_miCompactCss);
-            miBehaviorRoot.DropDownItems.Add(_miEdgeSnap);
-            miBehaviorRoot.DropDownItems.Add(new ToolStripSeparator());
-            miBehaviorRoot.DropDownItems.Add(_miSmartPeek);
-            miBehaviorRoot.DropDownItems.Add(_miFastTrack);
-            miBehaviorRoot.DropDownItems.Add(_miStrictGate);
-            miBehaviorRoot.DropDownItems.Add(_miAutoContinue);
-            miBehaviorRoot.DropDownItems.Add(_miAutoPauseBlocked);
-            miBehaviorRoot.DropDownItems.Add(_miAutoWrapUp);
-            miBehaviorRoot.DropDownItems.Add(_miPreventSleep);
-            miBehaviorRoot.DropDownItems.Add(_miMaxAutoContinueRoot);
-            miBehaviorRoot.DropDownItems.Add(_miChatMirror);
-
-            // Opacity submenu
-            _miOpacityRoot = new ToolStripMenuItem("基础透明度");
-            StyleSubMenu(_miOpacityRoot);
-            int[] levels = new int[] { 100, 94, 85, 75, 65, 50 };
-            for (int i = 0; i < levels.Length; i++)
-            {
-                int pct = levels[i];
-                ToolStripMenuItem item = new ToolStripMenuItem(pct + "%");
-                item.Tag = pct;
-                item.Click += delegate { ApplyOpacity(pct / 100.0); };
-                _miOpacityRoot.DropDownItems.Add(item);
-            }
-
-            // Zoom submenu
-            _miZoomRoot = new ToolStripMenuItem("页面缩放比例");
-            StyleSubMenu(_miZoomRoot);
-            int[] zooms = new int[] { 80, 85, 90, 95, 100, 110 };
-            for (int i = 0; i < zooms.Length; i++)
-            {
-                int z = zooms[i];
-                ToolStripMenuItem item = new ToolStripMenuItem(z + "%");
-                item.Tag = z;
-                item.Click += delegate { ApplyZoom(z / 100.0); };
-                _miZoomRoot.DropDownItems.Add(item);
-            }
-
-            ToolStripMenuItem miProjectSettings = new ToolStripMenuItem("工作模式与模板设置...");
-            miProjectSettings.Click += delegate { ShowProjectSettingsDialog(); };
-
-            ToolStripMenuItem miHotkeys = new ToolStripMenuItem("自定义快捷键...");
-            miHotkeys.Click += delegate { ShowHotkeySettingsDialog(); };
-
-            _miRememberUrl = new ToolStripMenuItem("记忆上次打开的对话页");
-            _miRememberUrl.Checked = _config.RememberLastUrl;
-            _miRememberUrl.Click += delegate
-            {
-                _config.RememberLastUrl = !_config.RememberLastUrl;
-                _miRememberUrl.Checked = _config.RememberLastUrl;
-                _config.Save();
-            };
-
-            _miAutoStart = new ToolStripMenuItem("开机自动启动");
-            _miAutoStart.Checked = StartupHelper.IsEnabled();
-            _miAutoStart.Click += delegate
-            {
-                bool next = !_miAutoStart.Checked;
-                StartupHelper.SetEnabled(next);
-                _miAutoStart.Checked = StartupHelper.IsEnabled();
-            };
-
-            ToolStripMenuItem miClearCache = new ToolStripMenuItem("清除缓存 / 重新登录");
-            miClearCache.Click += async delegate { await ClearCacheAndReloadAsync(); };
-
-            ToolStripMenuItem miResetPos = new ToolStripMenuItem("重置窗口与悬浮态位置");
-            miResetPos.Click += delegate { ResetPositions(); };
 
             ToolStripMenuItem miExit = new ToolStripMenuItem("退出 Dot Chat");
             miExit.Click += delegate { ExitApplication(); };
@@ -990,43 +706,16 @@ namespace DotFloatChat
             _trayMenu.Items.Add(miExpand);
             _trayMenu.Items.Add(miCollapse);
             _trayMenu.Items.Add(miQuickSend);
+            _trayMenu.Items.Add(miTasks);
             _trayMenu.Items.Add(miQueue);
-            _trayMenu.Items.Add(miHistory);
             _trayMenu.Items.Add(new ToolStripSeparator());
             _trayMenu.Items.Add(_miPauseResume);
             _trayMenu.Items.Add(_miSendNextNow);
-            _trayMenu.Items.Add(_miToggleMode);
-            _trayMenu.Items.Add(miHome);
             _trayMenu.Opening += OnTrayMenuOpening;
             _trayMenu.Items.Add(new ToolStripSeparator());
-            _trayMenu.Items.Add(_miLockExpanded);
-            _trayMenu.Items.Add(_miTopMost);
-            _trayMenu.Items.Add(miOrbStyleRoot);
-            _trayMenu.Items.Add(miBehaviorRoot);
-            _trayMenu.Items.Add(_miOpacityRoot);
-            _trayMenu.Items.Add(_miZoomRoot);
-            _trayMenu.Items.Add(miProjectSettings);
-            _trayMenu.Items.Add(miHotkeys);
-            _trayMenu.Items.Add(_miRememberUrl);
-            _trayMenu.Items.Add(_miAutoStart);
-            _trayMenu.Items.Add(new ToolStripSeparator());
-            _trayMenu.Items.Add(miClearCache);
-            _trayMenu.Items.Add(miResetPos);
+            _trayMenu.Items.Add(miSettings);
             _trayMenu.Items.Add(miExit);
 
-            SyncOpacityMenuChecks();
-            SyncZoomMenuChecks();
-        }
-
-        private static void StyleSubMenu(ToolStripMenuItem parent)
-        {
-            ToolStripDropDownMenu drop = parent.DropDown as ToolStripDropDownMenu;
-            if (drop != null)
-            {
-                drop.ShowImageMargin = false;
-                drop.ShowCheckMargin = true;
-                drop.BackColor = Color.FromArgb(22, 26, 33);
-            }
         }
 
         private bool IsNotchStyle
@@ -1034,20 +723,11 @@ namespace DotFloatChat
             get { return string.Equals(_config.OrbStyle, "notch", StringComparison.OrdinalIgnoreCase); }
         }
 
-        private void SyncOrbStyleChecks()
-        {
-            bool isNotch = IsNotchStyle;
-            bool isPill = string.Equals(_config.OrbStyle, "pill", StringComparison.OrdinalIgnoreCase);
-            if (_miStyleNotch != null) _miStyleNotch.Checked = isNotch;
-            if (_miStylePill != null) _miStylePill.Checked = isPill;
-            if (_miStyleOrb != null) _miStyleOrb.Checked = !isNotch && !isPill;
-        }
 
         private void SetOrbStyle(string style)
         {
             _config.OrbStyle = style;
             _config.Save();
-            SyncOrbStyleChecks();
             if (_orbForm != null)
             {
                 _orbForm.ApplyStyleAndSnap();
@@ -1069,7 +749,9 @@ namespace DotFloatChat
             _notifyIcon.Icon = _trayIcon;
             _notifyIcon.Text = "Dot Chat 悬浮窗";
             _notifyIcon.ContextMenuStrip = _trayMenu;
+#if !DOT_ISOLATED_TEST
             _notifyIcon.Visible = true;
+#endif
             _notifyIcon.MouseClick += OnTrayMouseClick;
         }
 
@@ -1086,51 +768,24 @@ namespace DotFloatChat
                     ? ("立即发送队首 (" + _queueStore.Count + " 条待发)")
                     : "立即发送队首（队列为空）";
             }
-            if (_miToggleMode != null)
-            {
-                _miToggleMode.Text = _queueStore.IsSmartMode
-                    ? "当前：空闲即发（点击切定时）"
-                    : "当前：定时发送（点击切空闲即发）";
-            }
-            if (_miSmartPeek != null) _miSmartPeek.Checked = _config.OrbSmartPeek;
-            if (_miFastTrack != null) _miFastTrack.Checked = _config.FastTrackOnPushed;
-            if (_miStrictGate != null) _miStrictGate.Checked = _config.StrictCompletionGate;
-            if (_miAutoContinue != null) _miAutoContinue.Checked = _config.AutoContinueUntilPushed;
-            if (_miAutoPauseBlocked != null) _miAutoPauseBlocked.Checked = _config.AutoPauseOnBlocked;
-            if (_miAutoWrapUp != null) _miAutoWrapUp.Checked = _config.AutoWrapUpOnContinueCap;
-            if (_miPreventSleep != null) _miPreventSleep.Checked = _config.PreventSleepWhileQueued;
-            if (_miChatMirror != null) _miChatMirror.Checked = _config.MirrorChatLog;
-            SyncMaxAutoContinueChecks();
         }
 
-        private void SyncMaxAutoContinueChecks()
+        private void OnQueueResumed(object sender, EventArgs e)
         {
-            if (_miMaxAutoContinueRoot == null) return;
-            foreach (ToolStripItem item in _miMaxAutoContinueRoot.DropDownItems)
-            {
-                ToolStripMenuItem mi = item as ToolStripMenuItem;
-                if (mi != null && mi.Tag is int)
-                {
-                    mi.Checked = ((int)mi.Tag == _config.MaxAutoContinuePerTask);
-                }
-            }
+            // The panel, tray and floating strip share one resume transition.
+            _blockedForCurrentSend = false;
+            _lastReplyWasTechBlocked = false;
+            _wrapUpAttemptedForCurrentSend = false;
+            _wrapUpAttemptCount = 0;
+            _progressHeartbeatCount = 0;
+            _needsAttention = false;
+            _attentionReason = "";
+            _autoContinueCount = 0;
         }
 
         private void ToggleQueuePaused()
         {
             bool next = !_queueStore.IsPaused;
-            if (!next)
-            {
-                // Resuming manually clears previous blocked / cap circuit breaker
-                _blockedForCurrentSend = false;
-                _lastReplyWasTechBlocked = false;
-                _wrapUpAttemptedForCurrentSend = false;
-                _wrapUpAttemptCount = 0;
-                _progressHeartbeatCount = 0;
-                _needsAttention = false;
-                _attentionReason = "";
-                _autoContinueCount = 0;
-            }
             _queueStore.SetPaused(next);
             if (_orbForm != null)
             {
@@ -1141,6 +796,8 @@ namespace DotFloatChat
         private void BuildOrb()
         {
             _orbForm = new DotOrbForm(_config, _trayMenu);
+            _orbForm.OpenTasks += ShowTasks;
+            _orbForm.OpenSettings += delegate{ShowPreferences(-1);};
             _orbForm.PositionInitialOrRestore();
             _orbForm.OrbClicked += delegate
             {
@@ -1176,6 +833,7 @@ namespace DotFloatChat
 
         private async void OnFormLoad(object sender, EventArgs e)
         {
+            _compute.Start();
             NativeMethods.TryApplyWindows11Style(Handle);
             RegisterAllHotkeys();
             _interactionTimer.Start();
@@ -1413,7 +1071,7 @@ namespace DotFloatChat
             float dlgDpi = NativeMethods.GetDpiScaleForWindow(Handle);
             using (ProjectSettingsDialog dlg = new ProjectSettingsDialog(_config, dlgDpi))
             {
-                if (dlg.ShowDialog(this) == DialogResult.OK)
+                if (dlg.ShowDialog(SettingsOwner) == DialogResult.OK)
                 {
                     _config.WorkflowProfile = dlg.WorkflowProfile;
                     _config.ProjectWorkDir = dlg.ProjectWorkDir;
@@ -1445,7 +1103,7 @@ namespace DotFloatChat
                 _config.QuickSendHotkeyMod, _config.QuickSendHotkeyKey,
                 dlgDpi))
             {
-                if (dlg.ShowDialog(this) == DialogResult.OK)
+                if (dlg.ShowDialog(SettingsOwner) == DialogResult.OK)
                 {
                     _config.ToggleHotkeyMod = dlg.ToggleMod;
                     _config.ToggleHotkeyKey = dlg.ToggleKey;
@@ -1563,11 +1221,22 @@ namespace DotFloatChat
 
         private async Task InjectHelperScriptAsync(CoreWebView2 core)
         {
-            string compactFlag = _config.CompactCss ? "true" : "false";
+            await core.AddScriptToExecuteOnDocumentCreatedAsync(BuildHelperScript(_config.CompactCss, _queueStore.Count));
+        }
+
+        internal static string BuildHelperScript(bool compact, int queueCount)
+        {
+            string replyMonitor;
+            using (var reader = new System.IO.StreamReader(typeof(ChatForm).Assembly.GetManifestResourceStream("DotFloatChat.ReplyMonitor.js")))
+                replyMonitor = reader.ReadToEnd();
+            string queueSender;
+            using (var reader = new System.IO.StreamReader(typeof(ChatForm).Assembly.GetManifestResourceStream("DotFloatChat.QueueSender.js")))
+                queueSender = reader.ReadToEnd();
+            string compactFlag = compact ? "true" : "false";
             string script =
                 "(function(){" +
                 "  window.__dotCompactEnabled = " + compactFlag + ";" +
-                "  window.__dotQueueCount = " + _queueStore.Count + ";" +
+                "  window.__dotQueueCount = " + queueCount + ";" +
                 "  function postMsg(obj){" +
                 "    try{ window.chrome.webview.postMessage(typeof obj==='string'?obj:JSON.stringify(obj)); }catch(e){}" +
                 "  }" +
@@ -1762,50 +1431,7 @@ namespace DotFloatChat
                 "    });" +
                 "    anchor.parentElement.insertBefore(btn, anchor);" +
                 "  }" +
-                "  window.__dotSendQueuedMessage = function(id, text){" +
-                "    try{" +
-                "      var comp=findComposer();" +
-                "      if(!comp){ postMsg({type:'queue_send_result',id:id,ok:false,reason:'NO_INPUT'}); return 'NO_INPUT'; }" +
-                "      var curDraft=getComposerText(comp);" +
-                "      if(curDraft && curDraft.length>0){" +
-                "        postMsg({type:'queue_send_result',id:id,ok:false,reason:'USER_TYPING'}); return 'USER_TYPING';" +
-                "      }" +
-                "      var origLen=text.trim().length;" +
-                "      window.__dotLastSentUserText = text.trim();" +
-                "      setComposerText(comp, text);" +
-                "      setTimeout(function(){" +
-                "        try{" +
-                "          var sendBtn=findSendButton();" +
-                "          if(sendBtn && !sendBtn.disabled){" +
-                "            window.__dotInternalSending=true;" +
-                "            sendBtn.click();" +
-                "            setTimeout(function(){" +
-                "              window.__dotInternalSending=false;" +
-                "              var left=getComposerText(findComposer());" +
-                "              var sentOk=(left.length===0 || (origLen>20 && left.length<origLen*0.15));" +
-                "              postMsg({type:'queue_send_result',id:id,ok:sentOk,reason:sentOk?'OK':'NOT_CLEARED'});" +
-                "            }, 320);" +
-                "            return;" +
-                "          }" +
-                "          comp.focus();" +
-                "          window.__dotInternalSending=true;" +
-                "          var kd=new KeyboardEvent('keydown',{key:'Enter',code:'Enter',keyCode:13,which:13,bubbles:true,cancelable:true});" +
-                "          comp.dispatchEvent(kd);" +
-                "          setTimeout(function(){" +
-                "            var b2=findSendButton();" +
-                "            if(b2 && !b2.disabled){ b2.click(); }" +
-                "            setTimeout(function(){" +
-                "              window.__dotInternalSending=false;" +
-                "              var left=getComposerText(findComposer());" +
-                "              var sentOk=(left.length===0 || (origLen>20 && left.length<origLen*0.15));" +
-                "              postMsg({type:'queue_send_result',id:id,ok:sentOk,reason:sentOk?'OK':'SEND_BLOCKED'});" +
-                "            }, 320);" +
-                "          }, 180);" +
-                "        }catch(err){ window.__dotInternalSending=false; postMsg({type:'queue_send_result',id:id,ok:false,reason:'ERR_CLICK'}); }" +
-                "      }, 150);" +
-                "      return 'DISPATCHED';" +
-                "    }catch(e){ window.__dotInternalSending=false; postMsg({type:'queue_send_result',id:id,ok:false,reason:'ERR'}); return 'ERR'; }" +
-                "  };" +
+                queueSender + "\n" +
                 "  function isLikelyUserBubble(el, text){" +
                 "    if(!el) return false;" +
                 "    if(el.closest && el.closest('form, [data-message-author-role=\"user\"]')) return true;" +
@@ -1836,36 +1462,11 @@ namespace DotFloatChat
                 "    }catch(e){}" +
                 "    return false;" +
                 "  }" +
-                "  function getRecentAssistantInfo(){" +
-                "    var sels=['[data-message-author-role=\"assistant\"]','main .markdown','main [class*=\"prose\"]','main article','[class*=\"markdown\"]'];" +
-                "    var nodes=null;" +
-                "    for(var s=0;s<sels.length;s++){" +
-                "      var list=document.querySelectorAll(sels[s]);" +
-                "      if(list && list.length>0){ nodes=list; break; }" +
-                "    }" +
-                "    if(!nodes || nodes.length===0) return {len:0, last:''};" +
-                "    var valid=[];" +
-                "    for(var i=Math.max(0,nodes.length-10);i<nodes.length;i++){" +
-                "      var el=nodes[i];" +
-                "      var t=(el.innerText||el.textContent||'').trim();" +
-                "      if(t.length<4) continue;" +
-                "      if(isLikelyUserBubble(el, t)) continue;" +
-                "      if(t.indexOf('【前置基线自检')>=0 || t.indexOf('【任务内容')>=0 || t.indexOf('【验收标准】')>=0 || t.indexOf('【量化验收标准】')>=0 || t.indexOf('【强制验证')>=0 || t.indexOf('【强制收尾')>=0 || t.indexOf('【执行与收尾要求】')>=0 || t.indexOf('【高优插队')>=0 || t.indexOf('回复最后一行必须严格输出')>=0 || t.indexOf('【自动续跑')>=0 || t.indexOf('【自动攻关推进')>=0 || t.indexOf('【自动换思路')>=0 || t.indexOf('【自动兜底收口')>=0 || t.indexOf('【静默探活】')>=0 || t.indexOf('请继续完成当前任务，不要跳转下一条')>=0) continue;" +
-                "      valid.push(t);" +
-                "    }" +
-                "    if(valid.length===0) return {len:0, last:''};" +
-                "    var start=Math.max(0, valid.length-2);" +
-                "    var total=0;" +
-                "    for(var j=start;j<valid.length;j++){ total+=valid[j].length; }" +
-                "    return {len:total, last:valid[valid.length-1]};" +
-                "  }" +
+                replyMonitor + "\n" +
                 "  function boot(){" +
                 "    applyCompactCss(window.__dotCompactEnabled);" +
                 "    ensureEnqueueButton();" +
-                "    var timer=null;" +
-                "    var replyTimer=null;" +
-                "    var lastLen=0;" +
-                "    var lastReplyPosted='';" +
+                "    startReplyMonitor();" +
                 "    var lastBusy=null;" +
                 "    var lastDetail='';" +
                 "    function reportStatus(force){" +
@@ -1873,14 +1474,6 @@ namespace DotFloatChat
                 "      if(force || st.busy!==lastBusy || st.detail!==lastDetail){" +
                 "        lastBusy=st.busy; lastDetail=st.detail;" +
                 "        postMsg({type:'dot_status',busy:st.busy,detail:st.detail});" +
-                "      }" +
-                "    }" +
-                "    function syncReply(isInit){" +
-                "      var info=getRecentAssistantInfo();" +
-                "      if(info.last && info.last.length>=4 && info.last!==lastReplyPosted){" +
-                "        lastReplyPosted=info.last;" +
-                "        var tail=info.last.length>3000?info.last.slice(-3000):info.last;" +
-                "        postMsg({type:'dot_reply',text:tail,initial:!!isInit});" +
                 "      }" +
                 "    }" +
                 "    function checkPageHealth(){" +
@@ -1915,44 +1508,14 @@ namespace DotFloatChat
                 "      }" +
                 "    }, true);" +
                 "    setInterval(function(){ ensureEnqueueButton(); reportStatus(false); }, 1000);" +
-                "    setInterval(function(){ reportStatus(true); syncReply(lastReplyPosted===''); checkPageHealth(); }, 3000);" +
-                "    setTimeout(function(){ syncReply(true); }, 2500);" +
-                "    var obs=new MutationObserver(function(muts){" +
-                "      ensureEnqueueButton();" +
-                "      reportStatus(false);" +
-                "      var meaningful=false;" +
-                "      for(var i=0;i<muts.length;i++){" +
-                "        if(muts[i].addedNodes && muts[i].addedNodes.length>0){ meaningful=true; break; }" +
-                "      }" +
-                "      if(!meaningful) return;" +
-                "      clearTimeout(timer);" +
-                "      timer=setTimeout(function(){" +
-                "        var info=getRecentAssistantInfo();" +
-                "        if(info.len!==lastLen && lastLen>0){" +
-                "          postMsg('dot_activity');" +
-                "        }" +
-                "        lastLen=info.len;" +
-                "        if(info.last && info.last.length>=4 && info.last!==lastReplyPosted){" +
-                "          clearTimeout(replyTimer);" +
-                "          replyTimer=setTimeout(function(){ syncReply(false); }, 1200);" +
-                "        }" +
-                "      }, 900);" +
-                "    });" +
-                "    if(document.body){" +
-                "      var initInfo=getRecentAssistantInfo();" +
-                "      lastLen=initInfo.len;" +
-                "      obs.observe(document.body,{childList:true,subtree:true});" +
-                "    }" +
+                "    setInterval(function(){ reportStatus(true); checkPageHealth(); }, 3000);" +
+                "    new MutationObserver(function(){ reportStatus(false); }).observe(document.body,{childList:true,subtree:true});" +
                 "    reportStatus(true);" +
                 "  }" +
                 "  if(document.readyState==='loading'){ document.addEventListener('DOMContentLoaded',boot); } else { boot(); }" +
                 "})();";
 
-            try
-            {
-                await core.AddScriptToExecuteOnDocumentCreatedAsync(script);
-            }
-            catch { }
+            return script;
         }
 
         private async void ApplyCompactCssLive()
@@ -2038,7 +1601,8 @@ namespace DotFloatChat
                     {
                         string replyText = dict.ContainsKey("text") ? Convert.ToString(dict["text"]) : "";
                         bool isInitial = dict.ContainsKey("initial") && Convert.ToBoolean(dict["initial"]);
-                        HandleDotReplyText(replyText, isInitial);
+                        bool older = dict.ContainsKey("older") && Convert.ToBoolean(dict["older"]);
+                        HandleDotReplyText(replyText, isInitial, older);
                     }
                     else if (string.Equals(type, "page_reconnecting", StringComparison.Ordinal))
                     {
@@ -2066,6 +1630,7 @@ namespace DotFloatChat
 
         private void HandleManualUserSend(string manualText)
         {
+            _draftBlockedSinceUtc = DateTime.MinValue;
             DateTime nowManual = DateTime.UtcNow;
             _lastDotActivityUtc = nowManual;
             _dotIdleSinceUtc = nowManual;
@@ -2252,128 +1817,6 @@ namespace DotFloatChat
             return false;
         }
 
-        private sealed class CompletionReceipt
-        {
-            public string Receipt;
-            public bool IsGitCommit;
-            public string TaskKey;
-            public string ContextText;
-        }
-
-        private static List<CompletionReceipt> ExtractAllCompletionReceipts(string replyText, bool requireGitPush, bool parallelMode)
-        {
-            List<CompletionReceipt> results = new List<CompletionReceipt>();
-            if (string.IsNullOrWhiteSpace(replyText)) return results;
-
-            string[] rawLines = replyText.Replace("\r\n", "\n").Replace("\r", "\n").Split('\n');
-            List<string> nonEmpty = new List<string>();
-            for (int i = 0; i < rawLines.Length; i++)
-            {
-                string line = rawLines[i].Trim();
-                if (line.Length > 0) nonEmpty.Add(line);
-            }
-            if (nonEmpty.Count == 0) return results;
-
-            int tailStart = Math.Max(0, nonEmpty.Count - 4);
-            string tailCombined = "";
-            for (int i = tailStart; i < nonEmpty.Count; i++)
-            {
-                tailCombined += nonEmpty[i] + "\n";
-            }
-
-            // In serial mode, reject partial mid-task push notes; in parallel mode, "继续做剩余" often refers to other active worktrees.
-            bool tailExplicitPartial = !parallelMode && (
-                tailCombined.IndexOf("继续做剩余", StringComparison.Ordinal) >= 0
-                || tailCombined.IndexOf("本条未完", StringComparison.Ordinal) >= 0
-                || tailCombined.IndexOf("暂未全部完工", StringComparison.Ordinal) >= 0
-                || tailCombined.IndexOf("部分推送", StringComparison.Ordinal) >= 0);
-
-            HashSet<string> seenHashes = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            for (int i = 0; i < nonEmpty.Count; i++)
-            {
-                string line = nonEmpty[i].Trim().Trim('`', '*', '_', ' ');
-                if (line.IndexOf("部分推送", StringComparison.Ordinal) >= 0
-                    || line.IndexOf("本条未完", StringComparison.Ordinal) >= 0
-                    || line.IndexOf("示例", StringComparison.Ordinal) >= 0
-                    || line.IndexOf("<7位commit>", StringComparison.Ordinal) >= 0)
-                {
-                    continue;
-                }
-
-                Match pm = Regex.Match(line, @"^PUSHED\s*[:：]\s*([0-9a-fA-F]{7,40})(?:\s*\|\s*([^|\r\n]+))?(?:\s*\|\s*([A-Za-z0-9_-]{2,32}))?", RegexOptions.IgnoreCase);
-                if (pm.Success)
-                {
-                    if (tailExplicitPartial && i >= tailStart) continue;
-                    string hash = pm.Groups[1].Value;
-                    if (hash.Length > 12) hash = hash.Substring(0, 12);
-                    if (string.Equals(hash, "0000000", StringComparison.OrdinalIgnoreCase)
-                        || string.Equals(hash, "1234567", StringComparison.OrdinalIgnoreCase)
-                        || string.Equals(hash, "abcdef0", StringComparison.OrdinalIgnoreCase))
-                    {
-                        continue;
-                    }
-                    if (!seenHashes.Add(hash)) continue;
-
-                    string explicitKey = pm.Groups[3].Success ? pm.Groups[3].Value.Trim() : "";
-                    if (string.Equals(explicitKey, "TASK_ID", StringComparison.OrdinalIgnoreCase))
-                    {
-                        explicitKey = "";
-                    }
-                    // Build local context (2 lines before + current line) for accurate legacy keyword matching
-                    int ctxStart = Math.Max(0, i - 2);
-                    string ctx = "";
-                    for (int c = ctxStart; c <= i; c++) ctx += nonEmpty[c] + "\n";
-
-                    results.Add(new CompletionReceipt
-                    {
-                        Receipt = hash,
-                        IsGitCommit = true,
-                        TaskKey = explicitKey,
-                        ContextText = ctx + "\n" + replyText
-                    });
-                }
-            }
-
-            if (results.Count == 0 && !requireGitPush && !tailExplicitPartial)
-            {
-                for (int i = nonEmpty.Count - 1; i >= tailStart; i--)
-                {
-                    string line = nonEmpty[i].Trim().Trim('`', '*', '_', ' ');
-                    Match dm = Regex.Match(line, @"^DONE\s*[:：]\s*(.+)$", RegexOptions.IgnoreCase);
-                    if (dm.Success)
-                    {
-                        string summary = dm.Groups[1].Value.Trim();
-                        if (summary.Length >= 2 && summary.IndexOf("<一句话", StringComparison.Ordinal) < 0)
-                        {
-                            string rec = summary.Length > 24 ? ("DONE:" + summary.Substring(0, 24)) : ("DONE:" + summary);
-                            results.Add(new CompletionReceipt
-                            {
-                                Receipt = rec,
-                                IsGitCommit = false,
-                                TaskKey = "",
-                                ContextText = replyText
-                            });
-                            break;
-                        }
-                    }
-                }
-            }
-
-            return results;
-        }
-
-        private static bool TryExtractCompletionReceipt(string replyText, bool requireGitPush, out string receipt, out bool isGitCommit)
-        {
-            receipt = "";
-            isGitCommit = false;
-            List<CompletionReceipt> list = ExtractAllCompletionReceipts(replyText, requireGitPush, false);
-            if (list.Count == 0) return false;
-            CompletionReceipt last = list[list.Count - 1];
-            receipt = last.Receipt;
-            isGitCommit = last.IsGitCommit;
-            return true;
-        }
-
         private static string StripBlockedInstructionQuotes(string replyText)
         {
             if (string.IsNullOrWhiteSpace(replyText)) return "";
@@ -2402,11 +1845,16 @@ namespace DotFloatChat
                 return "外部环境阻塞 [ENV]: " + detail;
             }
 
+            // A login command, a status check or a request for help is not
+            // a failed operation. Keep explicit blockers and actual errors.
+            if (Regex.IsMatch(stripped, @"(?:^|\n|\s)BLOCKED\s*[:：]\s*gh\s+auth\b|\bgh\s+auth(?:\s+(?:login|status|refresh))?\s*[:：]?\s*(?:failed\b|required\b|失败|已失效|已过期)",
+                RegexOptions.IgnoreCase | RegexOptions.CultureInvariant))
+                return "外部环境阻塞「GitHub CLI 鉴权失败」";
+
             // Strictly unrecoverable external/environment failures ONLY
             // (Do NOT pause overnight queue on soft engineering questions like "是否允许关闭fat-LTO")
             string[] hardKw = new string[]
             {
-                "gh auth",
                 "authentication failed",
                 "permission denied",
                 "http 401",
@@ -2451,7 +1899,7 @@ namespace DotFloatChat
             {
                 string inflight = _queueStore.GetInFlightSummary();
                 return string.Format(
-                    "【并行槽静默探活】当前追踪在跑任务（{0}/{1}）：{2}。请简短同步各线当前编译/测试进度；若有任一 worktree 已验收通过，请立刻由主仓按序合入并 {3}，并在独立行严格输出：{4}（旧任务无 ID 可输出 PUSHED: <7位commit> | <变更文件数> 并注明对应任务编号，以便自动销账补发下一条）。",
+                    "【并行槽静默探活】当前追踪 {0}/{1} 项，编号 {2}。简报各线进度，已完整验收的工作按序合入并 {3}。如有已推送但仍在追踪的任务，只补回执，不重复提交。将全部完成回执放在同一条答复末尾，每项单独一行，严格写 {4}。未完成的任务仅报告进度。",
                     _queueStore.InFlightCount, _queueStore.MaxParallel, inflight, pushCmd, doneMarker);
             }
 
@@ -2528,76 +1976,85 @@ namespace DotFloatChat
                 nextAttempt, cap, doneMarker);
         }
 
-        private void HandleDotReplyText(string replyText, bool isInitial)
+        private void HandleDotReplyText(string replyText, bool isInitial, bool older)
         {
             if (string.IsNullOrWhiteSpace(replyText)) return;
-
-            string cleaned = replyText.Replace("\r", " ").Replace("\n", " ").Trim();
-            _lastReplySnippet = cleaned.Length > 120 ? cleaned.Substring(cleaned.Length - 120) : cleaned;
-
-            List<CompletionReceipt> receipts = ExtractAllCompletionReceipts(replyText, _currentTaskRequiresGitPush, _queueStore.IsParallelDagMode || _queueStore.InFlightCount > 0);
-            bool hasReceipt = receipts.Count > 0;
-            string commitForLog = "";
-
-            if (hasReceipt)
+            if (!older)
             {
-                bool anyNewReceipt = false;
-                List<string> completedNow = new List<string>();
+                string cleaned = replyText.Replace("\r", " ").Replace("\n", " ").Trim();
+                _lastReplySnippet = cleaned.Length > 120 ? cleaned.Substring(cleaned.Length - 120) : cleaned;
+            }
 
-                for (int r = 0; r < receipts.Count; r++)
+            bool parallel = _queueStore.IsParallelDagMode || _queueStore.InFlightCount > 0;
+            var receipts = CompletionReceipt.Extract(replyText, _currentTaskRequiresGitPush, parallel,
+                parallel ? _queueStore.GetInFlightSnapshot() : null);
+            string commitForLog = "";
+            bool anyNewReceipt = false;
+            bool unassigned = false;
+            var completedNow = new List<string>();
+            foreach (CompletionReceipt item in receipts)
+            {
+                // On reload a historical line can belong to an earlier run.
+                // Reconfirm it below instead of consuming the hash on sight.
+                if (isInitial) continue;
+                if (item.IsGitCommit && string.IsNullOrEmpty(item.TaskKey) && _seenPushedCommits.Contains(item.Receipt)) continue;
+                if (parallel)
                 {
-                    CompletionReceipt item = receipts[r];
-                    if (item.IsGitCommit) commitForLog = item.Receipt;
-
-                    bool isNewReceipt = item.IsGitCommit
-                        ? !_seenPushedCommits.Contains(item.Receipt)
-                        : !string.Equals(item.Receipt, _lastPushedCommit, StringComparison.OrdinalIgnoreCase);
-
-                    if (item.IsGitCommit) _seenPushedCommits.Add(item.Receipt);
-                    _lastPushedCommit = item.Receipt;
-
-                    if (!isInitial && isNewReceipt)
+                    string key = _queueStore.CompleteInFlightByReceipt(item.Receipt, item.TaskKey, item.ContextText);
+                    if (string.IsNullOrEmpty(key))
                     {
-                        anyNewReceipt = true;
-                        _pushedCommitForCurrentSend = item.Receipt;
-                        if (_queueStore.IsParallelDagMode || _queueStore.InFlightCount > 0)
-                        {
-                            string doneKey = _queueStore.CompleteInFlightByReceipt(item.Receipt, item.TaskKey, item.ContextText);
-                            if (!string.IsNullOrEmpty(doneKey)) completedNow.Add(doneKey);
-                        }
-                        else
-                        {
-                            _queueStore.UpdateLatestHistoryResult(item.Receipt, "done");
-                        }
+                        if (item.IsGitCommit && string.IsNullOrEmpty(item.TaskKey)) unassigned = true;
+                        continue;
                     }
+                    completedNow.Add(key);
                 }
-
-                if (!isInitial && anyNewReceipt)
+                else
                 {
-                    _currentTaskExpectsPush = _queueStore.IsParallelDagMode && _queueStore.InFlightCount > 0;
-                    _lastReplySignalsIncomplete = false;
-                    _lastReplySignalsActiveProgress = _queueStore.IsParallelDagMode && _queueStore.InFlightCount > 0;
-                    _lastReplyWasTechBlocked = false;
-                    _blockedForCurrentSend = false;
-                    _wrapUpAttemptedForCurrentSend = false;
-                    _wrapUpAttemptCount = 0;
-                    _autoContinueCount = 0;
-                    _progressHeartbeatCount = 0;
-                    _needsAttention = false;
-                    _attentionReason = "";
-                    if (_queuePanel != null && completedNow.Count > 0)
-                    {
-                        _queuePanel.SetStatusNote("已销账完成：" + string.Join(", ", completedNow.ToArray()) + "（在跑 " + _queueStore.InFlightCount + "/" + _queueStore.MaxParallel + "）", 10);
-                    }
-                    if (_orbForm != null)
-                    {
-                        _orbForm.FlashBadge("✓", Color.FromArgb(52, 211, 153));
-                    }
-                    if (_queuePanel != null && _queuePanel.Visible)
-                    {
-                        _queuePanel.RefreshHistory();
-                    }
+                    if (item.IsGitCommit ? _seenPushedCommits.Contains(item.Receipt) :
+                        string.Equals(item.Receipt, _lastPushedCommit, StringComparison.OrdinalIgnoreCase)) continue;
+                    _queueStore.UpdateLatestHistoryResult(item.Receipt, "done");
                 }
+                if (item.IsGitCommit)
+                {
+                    _seenPushedCommits.Add(item.Receipt);
+                    commitForLog = item.Receipt;
+                }
+                _lastPushedCommit = item.Receipt;
+                _pushedCommitForCurrentSend = item.Receipt;
+                anyNewReceipt = true;
+            }
+            if (parallel && (_currentTaskRequiresGitPush || IsGitWorkflowMode) && _queueStore.InFlightCount > 0)
+                _receiptReview.Observe(replyText, _queueStore.GetInFlightSnapshot(), DateTime.UtcNow, unassigned);
+
+            if (anyNewReceipt)
+            {
+                _currentTaskExpectsPush = _queueStore.IsParallelDagMode && _queueStore.InFlightCount > 0;
+                _lastReplySignalsIncomplete = false;
+                _lastReplySignalsActiveProgress = _queueStore.IsParallelDagMode && _queueStore.InFlightCount > 0;
+                _lastReplyWasTechBlocked = false;
+                _blockedForCurrentSend = false;
+                _wrapUpAttemptedForCurrentSend = false;
+                _wrapUpAttemptCount = 0;
+                _autoContinueCount = 0;
+                _progressHeartbeatCount = 0;
+                _needsAttention = false;
+                _attentionReason = "";
+                if (_queuePanel != null && completedNow.Count > 0)
+                {
+                    _queuePanel.SetStatusNote("已销账完成：" + string.Join(", ", completedNow.ToArray()) + "（在跑 " + _queueStore.InFlightCount + "/" + _queueStore.MaxParallel + "）", 10);
+                }
+                if (_orbForm != null)
+                {
+                    _orbForm.FlashBadge("✓", Color.FromArgb(52, 211, 153));
+                }
+                if (_queuePanel != null && _queuePanel.Visible)
+                {
+                    _queuePanel.RefreshHistory();
+                }
+            }
+            else if (older)
+            {
+                // Backfilled text must not replace the newest status.
             }
             else if (isInitial)
             {
@@ -2794,6 +2251,7 @@ namespace DotFloatChat
                     || string.Equals(_sendingMessageId, ProgressHeartbeatMessageId, StringComparison.Ordinal);
                 _isQueueSending = false;
                 _sendingMessageId = null;
+                _sendAttemptId = null;
                 if (_queuePanel != null) _queuePanel.SetStatusNote("发送超时，15s 后重试");
                 if (wasAutoCont) _autoContinuePostponeUntilUtc = DateTime.UtcNow.AddSeconds(15);
                 else _queueStore.PostponeNextBySeconds(15);
@@ -2927,6 +2385,41 @@ namespace DotFloatChat
             if (_blockedForCurrentSend)
             {
                 return;
+            }
+
+            // A summary can mention a finished task without a machine-readable
+            // receipt. Ask once, after a quiet period, without taking a slot.
+            if (_queueStore.InFlightCount > 0 && _config.AutoContinueUntilPushed &&
+                now >= _autoContinuePostponeUntilUtc && quietSec >= 20 &&
+                (_lastQueueSendUtc == DateTime.MinValue || (now - _lastQueueSendUtc).TotalSeconds >= 30) &&
+                (!_dotBusy || (_dotBusyDetail != "生成中" && _dotBusyDetail != "输出中")))
+            {
+                string missing = _receiptReview.DueKeys(_queueStore.GetInFlightSnapshot(), now);
+                if (missing.Length > 0)
+                {
+                    SendAutoContinueNudgeAsync(false, true, "【回执核对】请仅核对 " + missing +
+                        "。已完整验收并推送的任务请在同一条回复末尾逐项补发一行 PUSHED: <7位提交号> | <变更文件数> | <任务编号>。未完成的只说明进度。不重复提交或推送，其他任务照常继续。", true);
+                    return;
+                }
+                // Carry a completed batch on the next quiet turn. This never adds a
+                // queue item or treats the result as a repository completion.
+                if (readyCandidate == null && IsGitWorkflowMode && ContainsUnsentResults(_queueStore.ParallelReminder))
+                {
+                    SendAutoContinueNudgeAsync(false, true, "【验证结果】请核对本批结果并确认对象号，继续未完工作。");
+                    return;
+                }
+                if (readyCandidate == null && IsGitWorkflowMode && _config.MirrorChatLog &&
+                    _queueStore.PendingDemand().Length > 0)
+                {
+                    SendAutoContinueNudgeAsync(false, true, "", false, true);
+                    return;
+                }
+                if (readyCandidate == null && IsGitWorkflowMode && _queueStore.ParallelReminder.Length > 0 &&
+                    (now - _lastResourceReminderUtc).TotalMinutes >= 15)
+                {
+                    SendAutoContinueNudgeAsync(false, true, "【资源检查】请在不打断当前工作的前提下检查余量，在下一次进度中回报。无需单独提交。");
+                    return;
+                }
             }
 
             // Parallel DAG Mode: if we have a free slot (< MaxParallel) AND a dependency-ready, non-conflicting task,
@@ -3197,10 +2690,18 @@ namespace DotFloatChat
             string statusLine = "空闲";
             string badgeLabel = count > 0 ? ("入队 " + count) : "入队";
 
-            if (_needsAttention)
+            // Draft protection is a temporary wait, never a queue pause.
+            // Make it visible even when the queue panel is collapsed.
+            bool draftBlocked = _draftBlockedSinceUtc != DateTime.MinValue
+                && (nowUtc - _draftBlockedSinceUtc).TotalSeconds >= 60
+                && !_queueStore.IsPaused && (count > 0 || _queueStore.InFlightCount > 0);
+            bool needsAttention = _needsAttention || draftBlocked;
+            string attentionReason = _needsAttention ? _attentionReason :
+                (draftBlocked ? "输入框有草稿，等待发送" : "");
+            if (needsAttention)
             {
                 orbMode = OrbVisualMode.Attention;
-                statusLine = string.IsNullOrEmpty(_attentionReason) ? "需要人工查看" : _attentionReason;
+                statusLine = string.IsNullOrEmpty(attentionReason) ? "需要人工查看" : attentionReason;
                 badgeLabel = count > 0 ? ("注意 · " + count) : "注意";
             }
             else if (_queueStore.IsPaused)
@@ -3266,7 +2767,7 @@ namespace DotFloatChat
                 badgeLabel = count > 0 ? ("入队 " + count) : "入队";
             }
 
-            if (_queueStore.IsParallelDagMode && _queueStore.InFlightCount > 0 && !_needsAttention && !_queueStore.IsPaused)
+            if (_queueStore.IsParallelDagMode && _queueStore.InFlightCount > 0 && !needsAttention && !_queueStore.IsPaused)
             {
                 string parTag = "并行 " + _queueStore.InFlightCount + "/" + _queueStore.MaxParallel;
                 if (!statusLine.Contains("并行"))
@@ -3293,7 +2794,7 @@ namespace DotFloatChat
                 snap.NextTitle = nextTitle;
                 snap.LastCommit = _lastPushedCommit;
                 snap.LastReplySnippet = _lastReplySnippet;
-                snap.NeedsAttention = _needsAttention;
+                snap.NeedsAttention = needsAttention;
                 _orbForm.UpdateStatus(snap);
             }
 
@@ -3316,8 +2817,8 @@ namespace DotFloatChat
                     remainBuf,
                     _lastReplySnippet,
                     _lastPushedCommit,
-                    _needsAttention,
-                    _attentionReason,
+                    needsAttention,
+                    attentionReason,
                     _autoContinueCount,
                     _config.MaxAutoContinuePerTask,
                     _currentTaskExpectsPush);
@@ -3348,7 +2849,19 @@ namespace DotFloatChat
             }
         }
 
-        private async void SendAutoContinueNudgeAsync(bool isWrapUp, bool isProgressHeartbeat)
+        // Heartbeats share a queue ID. A delayed callback from a timed-out
+        // heartbeat must not acknowledge a newer batch of local results.
+        private async Task DispatchToComposerAsync(string token, string text)
+        {
+            var ser = new JavaScriptSerializer();
+            string jsId = ser.Serialize(token);
+            string jsText = ser.Serialize(text);
+            string call = "if(window.__dotSendQueuedMessage){ window.__dotSendQueuedMessage(" + jsId + "," + jsText + "); } else { window.chrome.webview.postMessage(JSON.stringify({type:'queue_send_result',id:" + jsId + ",ok:false,reason:'NO_HOOK'})); }";
+            await _webView.CoreWebView2.ExecuteScriptAsync(call);
+        }
+
+        private async void SendAutoContinueNudgeAsync(bool isWrapUp, bool isProgressHeartbeat,
+            string overridePrompt = null, bool receiptReview = false, bool demand = false)
         {
             if (_isQueueSending || !_webViewReady || _webView.CoreWebView2 == null) return;
 
@@ -3356,15 +2869,21 @@ namespace DotFloatChat
                 ? ProgressHeartbeatMessageId
                 : (isWrapUp ? AutoWrapUpMessageId : AutoContinueMessageId);
             int nextAttempt = _autoContinueCount + 1;
-            string promptText = BuildAutoContinuePrompt(nextAttempt, isWrapUp, isProgressHeartbeat);
+            _sendingReceiptReview = receiptReview;
+            _sendingDemand = demand;
+            string promptText = overridePrompt ?? BuildAutoContinuePrompt(nextAttempt, isWrapUp, isProgressHeartbeat);
+            _sentReminder = demand ? _queueStore.PendingDemand() : (IsGitWorkflowMode && !receiptReview ? _queueStore.ParallelReminder : "");
+            if (demand && _sentReminder.Length == 0) { _sendingDemand = false; return; }
+            if (_sentReminder.Length > 0) promptText = _sentReminder + "\n" + promptText;
             _lastAutoPromptSent = promptText;
 
             _isQueueSending = true;
             _sendingMessageId = msgId;
+            string token = _sendAttemptId = Guid.NewGuid().ToString("N");
             _sendStartedUtc = DateTime.UtcNow;
             if (_queuePanel != null)
             {
-                string note = isProgressHeartbeat
+                string note = demand ? "正在提醒 Dot 发送就绪候选..." : isProgressHeartbeat
                     ? "后台静默超时，正在发送温和探活..."
                     : (isWrapUp ? "正在发送自动兜底收口指令..." : ("正在自动攻关续跑 (" + nextAttempt + "/" + _config.MaxAutoContinuePerTask + ")..."));
                 _queuePanel.SetStatusNote(note, 6);
@@ -3373,15 +2892,11 @@ namespace DotFloatChat
 
             try
             {
-                JavaScriptSerializer ser = new JavaScriptSerializer();
-                string jsId = ser.Serialize(msgId);
-                string jsText = ser.Serialize(promptText);
-                string call = "if(window.__dotSendQueuedMessage){ window.__dotSendQueuedMessage(" + jsId + "," + jsText + "); } else { window.chrome.webview.postMessage(JSON.stringify({type:'queue_send_result',id:" + jsId + ",ok:false,reason:'NO_HOOK'})); }";
-                await _webView.CoreWebView2.ExecuteScriptAsync(call);
+                await DispatchToComposerAsync(token, promptText);
             }
             catch
             {
-                HandleQueueSendResult(msgId, false, "EXEC_ERR");
+                HandleQueueSendResult(token, false, "EXEC_ERR");
             }
         }
 
@@ -3391,6 +2906,7 @@ namespace DotFloatChat
 
             _isQueueSending = true;
             _sendingMessageId = item.Id;
+            string token = _sendAttemptId = Guid.NewGuid().ToString("N");
             _sendStartedUtc = DateTime.UtcNow;
             if (_queuePanel != null)
             {
@@ -3400,28 +2916,34 @@ namespace DotFloatChat
 
             try
             {
-                JavaScriptSerializer ser = new JavaScriptSerializer();
-                string jsId = ser.Serialize(item.Id);
-                string jsText = ser.Serialize(item.Text);
-                string call = "if(window.__dotSendQueuedMessage){ window.__dotSendQueuedMessage(" + jsId + "," + jsText + "); } else { window.chrome.webview.postMessage(JSON.stringify({type:'queue_send_result',id:" + jsId + ",ok:false,reason:'NO_HOOK'})); }";
-                await _webView.CoreWebView2.ExecuteScriptAsync(call);
+                _sendingReceiptReview = false;
+                _sendingDemand = false;
+                _sentReminder = IsGitWorkflowMode ? _queueStore.ParallelReminder : "";
+                string outgoing = item.Text;
+                if (_sentReminder.Length > 0)
+                {
+                    int firstBreak = outgoing.IndexOf('\n');
+                    outgoing = firstBreak < 0 ? _sentReminder + "\n" + outgoing :
+                        outgoing.Insert(firstBreak + 1, _sentReminder + "\n");
+                }
+                _outgoingQueueText = outgoing;
+                await DispatchToComposerAsync(token, outgoing);
             }
             catch
             {
-                HandleQueueSendResult(item.Id, false, "EXEC_ERR");
+                HandleQueueSendResult(token, false, "EXEC_ERR");
             }
         }
 
-        private void HandleQueueSendResult(string id, bool ok, string reason)
+        private void HandleQueueSendResult(string token, bool ok, string reason)
         {
-            if (!_isQueueSending) return;
-            if (!string.IsNullOrEmpty(_sendingMessageId) && !string.Equals(_sendingMessageId, id, StringComparison.Ordinal))
-            {
-                return;
-            }
-
+            if (!_isQueueSending || string.IsNullOrEmpty(token) ||
+                !string.Equals(_sendAttemptId, token, StringComparison.Ordinal)) return;
+            string id = _sendingMessageId;
             _isQueueSending = false;
             _sendingMessageId = null;
+            _sendAttemptId = null;
+            if (ok || reason != "USER_TYPING") _draftBlockedSinceUtc = DateTime.MinValue;
 
             bool isAutoContinue = string.Equals(id, AutoContinueMessageId, StringComparison.Ordinal);
             bool isAutoWrapUp = string.Equals(id, AutoWrapUpMessageId, StringComparison.Ordinal);
@@ -3431,6 +2953,11 @@ namespace DotFloatChat
             if (ok)
             {
                 DateTime nowSent = DateTime.UtcNow;
+                if (_sendingReceiptReview) _receiptReview.Sent();
+                _queueStore.ReminderSent(_sentReminder);
+                if (_sentReminder.Length > 0 && !_sendingDemand) _lastResourceReminderUtc = nowSent;
+                foreach (Match result in LocalResultHeader.Matches(_sentReminder ?? ""))
+                    _forwardedResults.Add(result.Groups[1].Value);
                 _waitingForDotReply = true;
                 _sawBusyAfterSend = false;
                 _lastQueueSendUtc = nowSent;
@@ -3449,7 +2976,11 @@ namespace DotFloatChat
 
                 if (isAutoNudge)
                 {
-                    if (isHeartbeat)
+                    if (_sendingDemand)
+                    {
+                        if (_queuePanel != null) _queuePanel.SetStatusNote("已提醒 Dot 发单，现有任务继续运行", 10);
+                    }
+                    else if (isHeartbeat)
                     {
                         _progressHeartbeatCount++;
                         if (_queuePanel != null) _queuePanel.SetStatusNote("已发后台静默探活 (" + _progressHeartbeatCount + "/6)，继续锁队等待", 10);
@@ -3492,7 +3023,7 @@ namespace DotFloatChat
                         _queueStore.RecordSentHistory(sentItem);
                         if (_config.MirrorChatLog)
                         {
-                            _queueStore.AppendChatMirror("user", sentItem.Text, "");
+                            _queueStore.AppendChatMirror("user", _outgoingQueueText ?? sentItem.Text, "");
                         }
                     }
                     _queueStore.MarkSent(id);
@@ -3503,6 +3034,7 @@ namespace DotFloatChat
             {
                 if (string.Equals(reason, "USER_TYPING", StringComparison.Ordinal))
                 {
+                    if (_draftBlockedSinceUtc == DateTime.MinValue) _draftBlockedSinceUtc = DateTime.UtcNow;
                     if (_queuePanel != null) _queuePanel.SetStatusNote("检测到你正在输入草稿，15s 后再试");
                     if (isAutoNudge) _autoContinuePostponeUntilUtc = DateTime.UtcNow.AddSeconds(15);
                     else _queueStore.PostponeNextBySeconds(15);
@@ -3576,7 +3108,6 @@ namespace DotFloatChat
             {
                 _config.ZoomFactor = z;
                 _config.Save();
-                SyncZoomMenuChecks();
             }
         }
 
@@ -3590,27 +3121,13 @@ namespace DotFloatChat
             {
                 try { _webView.ZoomFactor = zoom; } catch { }
             }
-            SyncZoomMenuChecks();
         }
 
-        private void SyncZoomMenuChecks()
-        {
-            if (_miZoomRoot == null) return;
-            int currentPct = (int)Math.Round(_config.ZoomFactor * 100);
-            foreach (ToolStripItem item in _miZoomRoot.DropDownItems)
-            {
-                ToolStripMenuItem mi = item as ToolStripMenuItem;
-                if (mi != null && mi.Tag is int)
-                {
-                    mi.Checked = Math.Abs((int)mi.Tag - currentPct) <= 2;
-                }
-            }
-        }
 
         private async Task ClearCacheAndReloadAsync()
         {
             DialogResult res = MessageBox.Show(
-                this,
+                SettingsOwner,
                 "确定要清除本地缓存和登录状态，并重新加载 Dot 首页吗？",
                 "清除缓存 / 重新登录",
                 MessageBoxButtons.YesNo,
@@ -4076,7 +3593,6 @@ namespace DotFloatChat
         {
             _lockExpanded = !_lockExpanded;
             _btnLock.IsActive = _lockExpanded;
-            if (_miLockExpanded != null) _miLockExpanded.Checked = _lockExpanded;
             _topTriggerStrip.Invalidate();
         }
 
@@ -4097,7 +3613,6 @@ namespace DotFloatChat
                 NativeMethods.SWP_NOMOVE | NativeMethods.SWP_NOSIZE | NativeMethods.SWP_NOACTIVATE);
 
             _btnPin.IsActive = topMost;
-            if (_miTopMost != null) _miTopMost.Checked = topMost;
             if (_orbForm != null) _orbForm.RefreshVisual();
         }
 
@@ -4116,22 +3631,8 @@ namespace DotFloatChat
             _opacitySlider.Value = Math.Max(35, Math.Min(100, (int)Math.Round(value * 100)));
             _suppressOpacitySlider = false;
 
-            SyncOpacityMenuChecks();
         }
 
-        private void SyncOpacityMenuChecks()
-        {
-            if (_miOpacityRoot == null) return;
-            int currentPct = (int)Math.Round(_config.Opacity * 100);
-            foreach (ToolStripItem item in _miOpacityRoot.DropDownItems)
-            {
-                ToolStripMenuItem mi = item as ToolStripMenuItem;
-                if (mi != null && mi.Tag is int)
-                {
-                    mi.Checked = Math.Abs((int)mi.Tag - currentPct) <= 2;
-                }
-            }
-        }
 
         private static string FormatOpacityLabel(double opacity)
         {
@@ -4343,6 +3844,12 @@ namespace DotFloatChat
             }
         }
 
+        protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
+        {
+            if(keyData==(Keys.Control|Keys.Oemcomma)){ShowPreferences(-1);return true;}
+            return base.ProcessCmdKey(ref msg,keyData);
+        }
+
         private void OnFormKeyDown(object sender, KeyEventArgs e)
         {
             if (e.Control && e.KeyCode == Keys.L)
@@ -4394,6 +3901,9 @@ namespace DotFloatChat
             _animTimer.Dispose();
             _queueTimer.Stop();
             _queueTimer.Dispose();
+            _compute.Dispose();
+            if(_preferences!=null&&!_preferences.IsDisposed)_preferences.Dispose();
+            if(_board!=null&&!_board.IsDisposed)_board.Dispose();
 
             _queueStore.SaveToDisk();
             _config.Save();
