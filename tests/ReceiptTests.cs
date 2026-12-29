@@ -189,10 +189,13 @@ namespace DotFloatChat
             };
             apply("EXTERNAL");
             Check(q.InFlightCount == 2, "park in smaller pool");
+            Check(q.HasEvidenceTask(parked.TaskKey) && !q.HasEvidenceTask("NO_SUCH_TASK"),
+                "parked task can receive evidence without a slot");
             Send(q, "SENSOR_207");
             apply("RESUME");
             Check(q.InFlightCount == 3 && !q.GetInFlightSummary().Contains(parked.TaskKey), "no capacity to resume");
             Check(q.CompleteInFlightByReceipt("3df44a1","SENSOR_207","") == "SENSOR_207", "new slot complete");
+            Check(!q.HasEvidenceTask("SENSOR_207"), "completed task has no further evidence to send");
             apply("RESUME");
             Check(q.InFlightCount == 3 && q.GetInFlightSummary().Contains(parked.TaskKey), "resume when available");
             Check(!Directory.Exists(Path.Combine(AppConfig.DataDir, "WebView2Data")), "isolated");
@@ -218,6 +221,32 @@ namespace DotFloatChat
             Check(detailPages.Count == 3 && detailPages[0].Groups[1].Value != detailPages[1].Groups[1].Value
                 && detailPages[1].Groups[1].Value == detailPages[2].Groups[1].Value,
                 "different evidence pages trigger delivery, same page is deduplicated");
+            var supplement = type.GetMethod("PendingSupplement", BindingFlags.Static | BindingFlags.NonPublic);
+            var forwarded = new System.Collections.Generic.HashSet<string> { detailBatch[0].Groups[1].Value };
+            Func<string,bool> current = key => key == "A";
+            Func<string,double,double,bool,bool,string> due = (text,quiet,since,streaming,reset) =>
+                (string)supplement.Invoke(null,new object[]{text,forwarded,current,quiet,since,streaming,reset});
+            var p1 = detailPages[0].Value + "x end=1234567890abcdef";
+            var p2 = detailPages[1].Value + "y end=abcdef1234567890";
+            var batch = "rules\r\n" + p1 + "\r\n" + p1 + "\n" + p2 + "\n" + p1.Replace(" A "," OLD ");
+            Check(due(batch,4,700,false,false)=="" && due(batch,30,9,false,false)=="" &&
+                due(batch,100,100,true,false)=="", "respect quiet period, send spacing and streaming");
+            Check(due(batch,5,10,false,false)==p1+"\n"+p2, "both new pages immediately after primary result");
+            Check(due(batch,8,13,false,false)==p1+"\n"+p2, "failed dispatch remains retryable");
+            forwarded.Add(detailPages[0].Groups[1].Value);
+            Check(due(batch,10,15,false,false)==p2, "skip page already dispatched");
+            forwarded.Add(detailPages[1].Groups[1].Value);
+            Check(due(batch,100,900,false,false)=="", "no repeat at the resource interval");
+            var setup = "LOCALRULES1 abc\n【本机计算 LOCAL-SETUP-12345678】";
+            Check(due(setup,6,10,false,true)==setup && due(setup,6,10,false,false)=="",
+                "an explicit reset carries the whole setup once");
+            var left = new string('l',80);
+            var right = new string('r',80);
+            q.AppendChatMirror("user",left + p1 + right,"");
+            q.AppendChatMirror("user",left + p2 + right,"");
+            q.AppendChatMirror("user",left + p2 + right,"");
+            Check(File.ReadAllLines(MessageQueueStore.ChatMirrorJsonlPath).Count(line => line.Contains(left))==2,
+                "same-length evidence with identical edges survives mirror deduplication");
             var classify = type.GetMethod("DetectHardExternalBlocker",BindingFlags.Static|BindingFlags.NonPublic);
             foreach (var text in new [] {
                 "授权连接器已成功发出 5 单。如果你完成登录，我再用 gh auth status 核实。",

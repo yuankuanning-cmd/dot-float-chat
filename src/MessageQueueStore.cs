@@ -323,6 +323,12 @@ namespace DotFloatChat
             get { return _data.InFlight == null ? 0 : _data.InFlight.FindAll(IsRunning).Count; }
         }
 
+        internal bool HasEvidenceTask(string key)
+        {
+            return _data.InFlight != null && _data.InFlight.Exists(t => t != null &&
+                !t.Legacy && !t.Exclusive && String.Equals(t.TaskKey, key, StringComparison.Ordinal));
+        }
+
         private static bool IsRunning(InFlightTask t)
         {
             return t != null && t.WaitingReason != "EXTERNAL";
@@ -1039,6 +1045,7 @@ namespace DotFloatChat
                 obj["MaxRustHeavy"] = _data.MaxRustHeavy;
                 obj["InFlightCount"] = InFlightCount;
                 obj["WaitProtocol"] = 1;
+                obj["LocalDetailProtocol"] = 1;
                 obj["WaitingKeys"] = _data.InFlight.FindAll(t => t != null && !IsRunning(t)).ConvertAll(t => t.TaskKey);
                 obj["InFlightKeys"] = GetInFlightSummary();
                 obj["CompletedTaskCount"] = _data.CompletedTaskKeys != null ? _data.CompletedTaskKeys.Count : 0;
@@ -1069,9 +1076,8 @@ namespace DotFloatChat
             {
                 string clean = (text ?? "").Trim();
                 if (clean.Length < 2) return;
-                string sig = role + "|" + clean.Length + "|" + (clean.Length > 120 ? clean.Substring(0, 60) + clean.Substring(clean.Length - 60) : clean);
+                string sig = role + "|" + clean;
                 if (string.Equals(sig, _lastMirroredSignature, StringComparison.Ordinal)) return;
-                _lastMirroredSignature = sig;
 
                 Directory.CreateDirectory(AppConfig.DataDir);
                 string ts = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss");
@@ -1082,6 +1088,7 @@ namespace DotFloatChat
                 row["text"] = clean;
                 JavaScriptSerializer ser = new JavaScriptSerializer();
                 File.AppendAllText(ChatMirrorJsonlPath, ser.Serialize(row) + Environment.NewLine, new UTF8Encoding(false));
+                _lastMirroredSignature = sig;
 
                 string dailyMd = Path.Combine(AppConfig.DataDir, "chat_mirror_" + DateTime.Now.ToString("yyyy-MM-dd") + ".md");
                 string block = "\n### [" + ts + "] " + role + (string.IsNullOrEmpty(pushedCommit) ? "" : (" (`" + pushedCommit + "`)")) + "\n\n" + clean + "\n";

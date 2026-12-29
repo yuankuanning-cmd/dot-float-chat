@@ -151,17 +151,45 @@ namespace DotFloatChat
         private readonly ReceiptReview _receiptReview = new ReceiptReview();
         private bool _sendingReceiptReview;
         private bool _sendingDemand;
+        private bool _sendingSupplement;
+        private bool _setupForwarded;
+        private const string SetupPrefix = "【本机计算 LOCAL-SETUP-";
         private DateTime _lastResourceReminderUtc = DateTime.UtcNow;
         private string _sentReminder = "";
         private string _outgoingQueueText;
         private readonly HashSet<string> _forwardedResults = new HashSet<string>(StringComparer.Ordinal);
         private static readonly Regex LocalResultHeader = new Regex(
-            @"(?m)^(LOCAL(?:RESULT|READY|DETAIL)1 [A-Z0-9_]{1,40} [0-9a-f]{40}(?: part=[0-9]+/[0-9]+)?) ", RegexOptions.CultureInvariant);
+            @"(?m)^(LOCAL(?:RESULT|READY|DETAIL)1 (?<key>[A-Z0-9_]{1,40}) [0-9a-f]{40}(?: part=[0-9]+/[0-9]+)?) ", RegexOptions.CultureInvariant);
+
+        // Evidence can arrive after the primary result was acknowledged or the
+        // task was parked. Keep the exact checksummed lines; only a successful send
+        // callback may put their page identities in the forwarded set.
+        private static string PendingSupplement(string reminder, HashSet<string> forwarded,
+            Func<string, bool> current, double quietSeconds, double sinceSend, bool streaming, bool needSetup)
+        {
+            if (streaming || quietSeconds < 5 || sinceSend < 10 || String.IsNullOrEmpty(reminder)) return "";
+            // The host only attaches the recovery instructions on an explicit
+            // reset request. They must be sent with their rules and setup marker.
+            if (needSetup && reminder.Contains(SetupPrefix)) return reminder;
+            if (!reminder.Contains("LOCALDETAIL1 ")) return "";
+            var lines = new List<string>();
+            var seen = new HashSet<string>(StringComparer.Ordinal);
+            foreach (string row in reminder.Split('\n'))
+            {
+                if (!row.StartsWith("LOCALDETAIL1 ", StringComparison.Ordinal)) continue;
+                Match match = LocalResultHeader.Match(row);
+                if (!match.Success || !current(match.Groups["key"].Value)) continue;
+                string identity = match.Groups[1].Value;
+                if (!forwarded.Contains(identity) && seen.Add(identity)) lines.Add(row.TrimEnd('\r'));
+            }
+            return String.Join("\n", lines);
+        }
 
         private bool ContainsUnsentResults(string reminder)
         {
             foreach (Match m in LocalResultHeader.Matches(reminder ?? ""))
-                if (!_forwardedResults.Contains(m.Groups[1].Value)) return true;
+                if (!m.Value.StartsWith("LOCALDETAIL1 ", StringComparison.Ordinal) &&
+                    !_forwardedResults.Contains(m.Groups[1].Value)) return true;
             return false;
         }
         private readonly HashSet<string> _seenPushedCommits = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -2387,6 +2415,26 @@ namespace DotFloatChat
                 return;
             }
 
+            // Do not wait for a resource reminder or require an occupied slot.
+            // A ready queue item already carries the complete current batch.
+            if (readyCandidate == null && IsGitWorkflowMode && _config.AutoContinueUntilPushed &&
+                _config.MirrorChatLog && now >= _autoContinuePostponeUntilUtc)
+            {
+                string reminder = _queueStore.ParallelReminder;
+                if (!reminder.Contains(SetupPrefix)) _setupForwarded = false;
+                string supplement = PendingSupplement(reminder, _forwardedResults,
+                    _queueStore.HasEvidenceTask, quietSec, (now - _lastQueueSendUtc).TotalSeconds,
+                    _dotBusy && (_dotBusyDetail == "生成中" || _dotBusyDetail == "输出中"),
+                    !_setupForwarded && _queueStore.InFlightCount > 0);
+                if (supplement.Length > 0)
+                {
+                    string prompt = supplement.Contains(SetupPrefix) ? "【恢复】已恢复的发件器和已接单的验证无需重复操作。" :
+                        "【追加诊断】仅补充已有验证，请按页核对。";
+                    SendAutoContinueNudgeAsync(false, true, prompt, supplement: supplement);
+                    return;
+                }
+            }
+
             // A summary can mention a finished task without a machine-readable
             // receipt. Ask once, after a quiet period, without taking a slot.
             if (_queueStore.InFlightCount > 0 && _config.AutoContinueUntilPushed &&
@@ -2861,7 +2909,7 @@ namespace DotFloatChat
         }
 
         private async void SendAutoContinueNudgeAsync(bool isWrapUp, bool isProgressHeartbeat,
-            string overridePrompt = null, bool receiptReview = false, bool demand = false)
+            string overridePrompt = null, bool receiptReview = false, bool demand = false, string supplement = null)
         {
             if (_isQueueSending || !_webViewReady || _webView.CoreWebView2 == null) return;
 
@@ -2871,8 +2919,9 @@ namespace DotFloatChat
             int nextAttempt = _autoContinueCount + 1;
             _sendingReceiptReview = receiptReview;
             _sendingDemand = demand;
+            _sendingSupplement = supplement != null;
             string promptText = overridePrompt ?? BuildAutoContinuePrompt(nextAttempt, isWrapUp, isProgressHeartbeat);
-            _sentReminder = demand ? _queueStore.PendingDemand() : (IsGitWorkflowMode && !receiptReview ? _queueStore.ParallelReminder : "");
+            _sentReminder = supplement ?? (demand ? _queueStore.PendingDemand() : (IsGitWorkflowMode && !receiptReview ? _queueStore.ParallelReminder : ""));
             if (demand && _sentReminder.Length == 0) { _sendingDemand = false; return; }
             if (_sentReminder.Length > 0) promptText = _sentReminder + "\n" + promptText;
             _lastAutoPromptSent = promptText;
@@ -2883,7 +2932,7 @@ namespace DotFloatChat
             _sendStartedUtc = DateTime.UtcNow;
             if (_queuePanel != null)
             {
-                string note = demand ? "正在提醒 Dot 发送就绪候选..." : isProgressHeartbeat
+                string note = _sendingSupplement ? "正在回传补充信息..." : demand ? "正在提醒 Dot 发送就绪候选..." : isProgressHeartbeat
                     ? "后台静默超时，正在发送温和探活..."
                     : (isWrapUp ? "正在发送自动兜底收口指令..." : ("正在自动攻关续跑 (" + nextAttempt + "/" + _config.MaxAutoContinuePerTask + ")..."));
                 _queuePanel.SetStatusNote(note, 6);
@@ -2918,6 +2967,7 @@ namespace DotFloatChat
             {
                 _sendingReceiptReview = false;
                 _sendingDemand = false;
+                _sendingSupplement = false;
                 _sentReminder = IsGitWorkflowMode ? _queueStore.ParallelReminder : "";
                 string outgoing = item.Text;
                 if (_sentReminder.Length > 0)
@@ -2955,6 +3005,7 @@ namespace DotFloatChat
                 DateTime nowSent = DateTime.UtcNow;
                 if (_sendingReceiptReview) _receiptReview.Sent();
                 _queueStore.ReminderSent(_sentReminder);
+                if (_sentReminder.Contains(SetupPrefix)) _setupForwarded = true;
                 if (_sentReminder.Length > 0 && !_sendingDemand) _lastResourceReminderUtc = nowSent;
                 foreach (Match result in LocalResultHeader.Matches(_sentReminder ?? ""))
                     _forwardedResults.Add(result.Groups[1].Value);
@@ -2976,7 +3027,11 @@ namespace DotFloatChat
 
                 if (isAutoNudge)
                 {
-                    if (_sendingDemand)
+                    if (_sendingSupplement)
+                    {
+                        if (_queuePanel != null) _queuePanel.SetStatusNote("补充信息已发出", 6);
+                    }
+                    else if (_sendingDemand)
                     {
                         if (_queuePanel != null) _queuePanel.SetStatusNote("已提醒 Dot 发单，现有任务继续运行", 10);
                     }
