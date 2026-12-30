@@ -701,6 +701,12 @@ fn collect(root: &Path, l: &mut Ledger, run: &mut Running) -> Result<()> {
                         && msg.contains(" metrics_detail="));
                 j.outcome = out;
                 j.notice = msg;
+                if j.outcome == "fail"
+                    && !j.detail_pending
+                    && details::failure_metrics(root, j).is_some()
+                {
+                    j.detail_pending = true;
+                }
             }
             Err(e) => {
                 let reason = safe_reason(&format!("{e:#}"));
@@ -1392,9 +1398,10 @@ fn tick(
         .jobs
         .iter()
         .filter(|j| j.detail_pending && details::current(&q, j))
-        .count() + dispatch.recovery.pending(&q);
+        .count()
+        + dispatch.recovery.pending(&q);
     let status = json!({"updated":now(),"pid":std::process::id(),"limit":"adaptive","resource":holding,"hold_reason":reason,
-        "detail_pending":supplements,"success_protocol":1,"measurement_version":2,
+        "detail_pending":supplements,"success_protocol":1,"measurement_version":3,
         "demand":{"state":l.demand.state(),"sent":l.demand.sent,"blocked":l.demand.blocked,"pending":l.demand.pending},
         "last_partial_push":l.partial_pushes.last(),"partial_push_count":l.partial_pushes.len(),
         "memory":{"reserve_mib":reserve,"growth_mib":growth.physical,"commit_growth_mib":growth.commit,

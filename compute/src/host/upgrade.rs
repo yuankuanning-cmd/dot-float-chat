@@ -6,6 +6,7 @@ use std::collections::HashSet;
 #[derive(Default)]
 pub(crate) struct Recovery {
     window: Option<std::ops::RangeInclusive<u64>>,
+    prior_v2: Option<u64>,
     checked: HashSet<String>,
     pages: Ledger,
 }
@@ -13,8 +14,19 @@ pub(crate) struct Recovery {
 impl Recovery {
     pub(crate) fn start(status: &Value, dir: &Path) -> Self {
         let mut this = Self::default();
-        if status["success_protocol"] == 1 && status["measurement_version"].is_null() {
-            this.window = Some(now()..=u64::MAX);
+        if status["success_protocol"] == 1
+            && (status["measurement_version"].is_null() || status["measurement_version"] == 2)
+        {
+            let started = now();
+            // v2 already handled pass and timeout pages. Only repair a recent
+            // failed diagnostic for a still-current instance, never past runs.
+            let from = if status["measurement_version"] == 2 {
+                this.prior_v2 = Some(started);
+                started.saturating_sub(15 * 60)
+            } else {
+                started
+            };
+            this.window = Some(from..=u64::MAX);
             this.pages.offset = dir
                 .join("chat_mirror.jsonl")
                 .metadata()
@@ -50,7 +62,18 @@ impl Recovery {
 
     pub(super) fn append(&mut self, root: &Path, q: &Value, ledger: &Ledger, text: &mut String) {
         let Some(window) = &self.window else { return };
-        for j in &ledger.jobs {
+        let mut seen = HashSet::new();
+        for j in ledger.jobs.iter().rev() {
+            // A newer job still compiling in this instance has no receipt
+            // of its own and does not supersede the latest finished one.
+            let current_attempt = j.finished != 0 && j.sent != 0 && seen.insert(&j.instance);
+            if self.prior_v2.is_some_and(|started| {
+                j.outcome != "fail"
+                    || (j.finished < started
+                        && (!current_attempt || !j.detail_sent || !j.notice.contains("diag=")))
+            }) {
+                continue;
+            }
             if !window.contains(&j.finished)
                 || j.sent == 0
                 || j.ack == 0
@@ -104,6 +127,9 @@ impl Recovery {
 }
 
 fn additional(root: &Path, j: &Record) -> Option<String> {
+    if j.outcome == "fail" {
+        return details::failure_metrics(root, j);
+    }
     if j.outcome == "timeout" && !j.detail_sent {
         return Some(details::extract(root, j));
     }

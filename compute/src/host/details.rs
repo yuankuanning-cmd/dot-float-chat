@@ -77,6 +77,72 @@ pub(super) fn request(l: &mut Ledger, q: &Value, line: &str) {
     }
 }
 
+pub(super) fn failure_metrics(root: &Path, j: &Record) -> Option<String> {
+    if j.outcome != "fail" || !wire::oid(&j.id) || !wire::key(&j.key) {
+        return None;
+    }
+    let mut ev = root.join("evidence").join(&j.id);
+    if build::reparse(&ev).ok()? {
+        return None;
+    }
+    let stage = if j.notice.contains(" FAST_SCREEN ") {
+        ev = ev.join("screen");
+        "FAST_SCREEN"
+    } else if j.fast {
+        "FAST_ONLY"
+    } else {
+        "RELEASE"
+    };
+    if build::reparse(&ev).ok()? {
+        return None;
+    }
+    let spec = optimize::read(&ev.join("spec.json"));
+    let tests = optimize::read(&ev.join("tests.json"));
+    let tree = tests["tree"].as_str()?;
+    if !wire::oid(tree)
+        || !j
+            .notice
+            .split_ascii_whitespace()
+            .any(|p| p.strip_prefix("tree=") == Some(tree))
+        || spec["job"]["task"] != j.key
+        || spec["job"]["id"] != j.id
+        || spec["tree"] != tree
+        || tests["fast"] != (j.fast || stage == "FAST_SCREEN")
+    {
+        return None;
+    }
+    let groups = tests["groups"].as_array()?;
+    if groups.len() > 12 {
+        return None;
+    }
+    let mut body = String::new();
+    for (i, g) in groups.iter().enumerate() {
+        if g["passed"] != 0 || g["ignored"] != 0 || !g["exit"].as_i64().is_some_and(|v| v != 0) {
+            continue;
+        }
+        let retry = ev.join(format!("retry-test-{i}.log"));
+        let p = if retry.is_file() {
+            retry
+        } else {
+            ev.join(format!("test-{i}.log"))
+        };
+        if build::reparse(&p).unwrap_or(true)
+            || !p.metadata().is_ok_and(|m| m.len() <= 16 * 1024 * 1024)
+        {
+            continue;
+        }
+        let Some(row) = success::observed_before_failure(&read_str(p)) else {
+            continue;
+        };
+        if body.len() + row.len() > 28_000 {
+            body.push_str(" [group_limit=true]");
+            break;
+        }
+        body.push_str(&format!(" g{} {row}", i + 1));
+    }
+    (!body.is_empty()).then(|| format!("{stage} FAIL 失败前实测，未执行断言不计通过。{body}"))
+}
+
 pub(super) fn extract(root: &Path, j: &Record) -> String {
     let ev = root.join("evidence").join(&j.id);
     let ev = if j.notice.contains(" FAST_SCREEN ")
@@ -143,6 +209,10 @@ pub(super) fn extract(root: &Path, j: &Record) -> String {
             j.finished.saturating_sub(j.started)
         );
     }
+    let measured = failure_metrics(root, j);
+    if !j.detail_requested && j.notice.contains("diag=") {
+        return measured.unwrap_or_default();
+    }
     let mut details = BTreeMap::<String, Vec<String>>::new();
     let covered = if j.detail_requested {
         ""
@@ -205,6 +275,12 @@ pub(super) fn extract(root: &Path, j: &Record) -> String {
         .join(" / ");
     if overflow {
         data.push_str(" 已达本次诊断上限，其他组的原始证据留在本机。");
+    }
+    if let Some(metrics) = measured {
+        if !data.is_empty() {
+            data.push_str(" / ")
+        }
+        data.push_str(&metrics);
     }
     if data.is_empty() && j.detail_requested {
         data.push_str("本地未找到可安全回传的失败测试明细，未记录量不能视为零。");
@@ -327,7 +403,10 @@ pub(super) fn append(root: &Path, l: &mut Ledger, q: &Value, text: &mut String) 
         if j.detail_sent
             || !supported(j)
             || (!failure && !j.detail_requested && !j.detail_pending)
-            || (!j.detail_requested && j.notice.contains("diag=") && j.detail_tags.is_empty())
+            || (!j.detail_requested
+                && !j.detail_pending
+                && j.notice.contains("diag=")
+                && j.detail_tags.is_empty())
             || j.finished == 0
             || j.sent == 0
             || (failure
@@ -584,6 +663,88 @@ mod tests {
         append(&root, &mut l, &q, &mut text);
         assert!(text.is_empty());
     }
+    #[test]
+    fn primary_diag_still_emits_bound_failure_phases_once() {
+        let (mut l, q, id) = fixture();
+        let root = env::temp_dir().join(format!("failure-phase-{}-{}", std::process::id(), now()));
+        let dir = root.join("evidence").join(&id);
+        fs::create_dir_all(&dir).unwrap();
+        let tree = "a".repeat(40);
+        fs::write(
+            dir.join("spec.json"),
+            json!({"job":{"id":id,"task":"T1"},"tree":tree}).to_string(),
+        )
+        .unwrap();
+        fs::write(
+            dir.join("tests.json"),
+            json!({"tree":tree,"fast":false,"groups":[{"passed":0,"ignored":0,"exit":101}]})
+                .to_string(),
+        )
+        .unwrap();
+        let log=concat!(
+          "running 1 test\ntest a ... EVENT phase=x status=begin elapsed_ms=0 null\n",
+          "EVENT phase=run status=ok elapsed_ms=111 null\n",
+          "EVENT phase=audit status=observed elapsed_ms=0 {\"archive_integrity\":\"consistent\",\"internal_ns\":73,\"residual\":1.234567890123456e-15,\"limits\":{\"drift\":0.1},\"times_ns\":[3,5],\"account\":443,\"note\":\"hide me\"}\n",
+          "EVENT phase=audit status=observed {\"token\":123}\n",
+          "failures:\n---- a stdout ----\nEVENT phase=extra status=ok elapsed_ms=888\n",
+          "test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured\n");
+        fs::write(dir.join("test-0.log"), log).unwrap();
+        let j = &mut l.jobs[0];
+        j.notice = format!("FAIL tree={tree} diag={{}}");
+        j.detail_pending = true;
+        let mut text = String::new();
+        append(&root, &mut l, &q, &mut text);
+        for key in [
+            "RELEASE FAIL",
+            "elapsed_ms=111",
+            "archive_integrity=consistent",
+            "internal_ns=73",
+            "limits.drift=0.1",
+            "times_ns=[3,5]",
+            "1.234567890123456e-15",
+        ] {
+            assert!(text.contains(key), "{key}: {text}");
+        }
+        assert!(
+            !text.contains("888")
+                && !text.contains("account")
+                && !text.contains("hide me")
+                && !text.contains("token")
+        );
+        observe(&mut l, &q, &json!({"role":"user","text":text}));
+        text.clear();
+        append(&root, &mut l, &q, &mut text);
+        assert!(text.is_empty() && l.jobs[0].detail_sent);
+        assert!(success::observed_before_failure(&log.replace("1 test", "2 tests")).is_none());
+        l.jobs[0].notice = "FAIL tree=wrong diag={}".into();
+        assert!(failure_metrics(&root, &l.jobs[0]).is_none());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires a locally selected completed evidence object, read only"]
+    fn replay_bound_failure() {
+        let root = PathBuf::from(env::var_os("DOT_REPLAY_ROOT").unwrap());
+        let id = env::var("DOT_REPLAY_OBJECT").unwrap();
+        let l: Ledger =
+            serde_json::from_slice(&fs::read(root.join("runtime/ledger.json")).unwrap()).unwrap();
+        let j = l
+            .jobs
+            .iter()
+            .find(|j| j.id == id && j.finished != 0 && j.ack != 0)
+            .unwrap();
+        let extra = failure_metrics(&root, j).expect("no scoped failure phases");
+        println!("{extra}");
+        let mut r = super::super::Recovery::start(
+            &json!({"success_protocol":1,"measurement_version":2}),
+            &root,
+        );
+        let q = json!({"InFlight":[{"TaskKey":j.key,"Id":j.instance}]});
+        let mut text = String::new();
+        r.append(&root, &q, &l, &mut text);
+        println!("recovery chars={}", text.len());
+    }
+
     #[test]
     fn automatic_timeout_detail_retains_progress_without_success_claim() {
         let (mut l, q, id) = fixture();

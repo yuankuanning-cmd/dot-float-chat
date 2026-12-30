@@ -93,6 +93,7 @@ fn field(name: &str, raw: &str, out: &mut Fields) {
             | "profile"
             | "scope"
             | "diagnostic"
+            | "archive_integrity"
             | "station"
             | "metric"
             | "metric_name"
@@ -293,7 +294,27 @@ fn parse(line: &str, direct: bool) -> Option<String> {
     let station = words.next().filter(|s| tagged && label(s));
     if let Some(start) = line.find('{') {
         let prefix = line[..start].trim_end().trim_end_matches('=');
-        if !prefix.is_empty()
+        // Writers also emit TAG phase=X status=Y elapsed_ms=N {measurements}.
+        // Parse each half under the same field policy. Never copy prefix text.
+        if tagged
+            && prefix
+                .split_ascii_whitespace()
+                .skip(1)
+                .any(|word| word.starts_with("phase=") || word.starts_with("stage="))
+        {
+            let keys = prefix.split_ascii_whitespace().skip(1);
+            if !keys.clone().all(|w| {
+                w.split_once('=').is_some_and(|(k, v)| {
+                    matches!(
+                        k,
+                        "phase" | "stage" | "status" | "elapsed_ms" | "elapsed_s" | "row" | "group"
+                    ) && (number(v) || allowed(v))
+                })
+            }) {
+                return None;
+            }
+            pairs(prefix, &mut values);
+        } else if !prefix.is_empty()
             && !identifier(prefix)
             && !station.is_some_and(|s| prefix == format!("{first} {s}"))
         {
@@ -352,6 +373,53 @@ pub(crate) fn last_progress(data: &str) -> Option<String> {
                 .any(|v| v.starts_with("stage=") || v.starts_with("phase=")))
         .then_some(row)
     })
+}
+
+/// Only instrumentation for a single failed test, before libtest starts
+/// printing captured stdout. A successful phase never changes the verdict.
+pub(crate) fn observed_before_failure(log: &str) -> Option<String> {
+    if log.lines().find(|l| l.starts_with("running ")) != Some("running 1 test")
+        || !log
+            .lines()
+            .any(|l| l.starts_with("test result: FAILED. 0 passed; 1 failed; 0 ignored;"))
+        || log
+            .lines()
+            .filter(|l| l.starts_with("test result:"))
+            .count()
+            != 1
+    {
+        return None;
+    }
+    let mut data = String::new();
+    let mut seen = std::collections::HashSet::new();
+    for line in log
+        .lines()
+        .take_while(|l| !matches!(l.trim(), "successes:" | "failures:") && !l.starts_with("---- "))
+    {
+        let Some(row) = parse(line.trim(), true) else {
+            continue;
+        };
+        let has = |key: &str| row.split_ascii_whitespace().any(|f| f.starts_with(key));
+        if !(has("phase=") || has("stage="))
+            || !has("status=")
+            || !(has("status=observed")
+                || has("status=ok")
+                || has("status=failed")
+                || has("status=error"))
+            || !seen.insert(row.clone())
+        {
+            continue;
+        }
+        if data.len() + row.len() > 12000 {
+            data.push_str(" [phase_limit=true]");
+            break;
+        }
+        if !data.is_empty() {
+            data.push_str(", ")
+        }
+        data.push_str(&row);
+    }
+    (!data.is_empty()).then_some(data)
 }
 
 impl Capture {
