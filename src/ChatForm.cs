@@ -244,6 +244,7 @@ namespace DotFloatChat
             _queueTimer = new Timer();
             _queueTimer.Interval = 1000;
             _queueTimer.Tick += OnQueueTimerTick;
+            DiskCleanup.Start();
 
             InitializeWindow();
             BuildContextMenu();
@@ -3956,6 +3957,7 @@ namespace DotFloatChat
             _animTimer.Dispose();
             _queueTimer.Stop();
             _queueTimer.Dispose();
+            DiskCleanup.Stop();
             _compute.Dispose();
             if(_preferences!=null&&!_preferences.IsDisposed)_preferences.Dispose();
             if(_board!=null&&!_board.IsDisposed)_board.Dispose();

@@ -53,6 +53,7 @@ echo Compiling single-file %OUTNAME% (x64, .NET Framework 4.x + embedded WebView
     "%SRC%\QueuePanel.cs" ^
     "%SRC%\HotkeyDialog.cs" ^
     "%SRC%\ProjectSettingsDialog.cs" ^
+    "%SRC%\DiskCleanup.cs" ^
     "%SRC%\ChatForm.cs" ^
     "%SRC%\Program.cs"
 
