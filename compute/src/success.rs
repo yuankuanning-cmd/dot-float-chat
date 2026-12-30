@@ -4,8 +4,11 @@ use super::*;
 use serde_json::value::RawValue;
 use std::collections::BTreeMap;
 
-const LIMIT: usize = 12_000;
+// Bound a complete, paginated export separately from the short primary receipt.
+const LIMIT: usize = 48_000;
 const INLINE: usize = 440;
+const MAX_FIELDS: usize = 256;
+const MAX_VECTOR: usize = 32;
 
 #[derive(Default, Debug, Serialize, Deserialize)]
 pub struct Capture {
@@ -27,41 +30,58 @@ fn identifier(s: &str) -> bool {
         && !diagnostics::private(s)
 }
 
-fn field(name: &str, raw: &str, out: &mut Vec<String>) {
-    if !identifier(name) || out.len() >= 96 {
+fn allowed(name: &str) -> bool {
+    identifier(name)
+        && ![
+            "auth",
+            "session",
+            "key",
+            "password",
+            "token",
+            "secret",
+            "nonce",
+            "private",
+            "cookie",
+            "email",
+            "phone",
+            "account",
+            "user",
+            "license",
+            "pin",
+            "passwd",
+            "credential",
+        ]
+        .iter()
+        .any(|word| {
+            name.split(['-', '_', '.', ':'])
+                .any(|s| s.eq_ignore_ascii_case(word))
+        })
+}
+
+fn number(s: &str) -> bool {
+    s.len() <= 32 && s.parse::<f64>().is_ok_and(f64::is_finite)
+}
+
+#[derive(Default)]
+struct Fields {
+    values: Vec<String>,
+    limited: bool,
+}
+
+fn field(name: &str, raw: &str, out: &mut Fields) {
+    if !allowed(name) {
         return;
     }
     let path = name.to_ascii_lowercase();
     let key = path.rsplit('.').next().unwrap_or(&path);
-    if [
-        "auth",
-        "session",
-        "key",
-        "password",
-        "token",
-        "secret",
-        "nonce",
-        "private",
-        "cookie",
-        "email",
-        "phone",
-        "account",
-        "user",
-        "license",
-        "pin",
-        "passwd",
-        "credential",
-    ]
-    .iter()
-    .any(|word| path.split(['-', '_', '.', ':']).any(|s| s == *word))
-    {
-        return;
-    }
     let value = raw
         .strip_prefix("Some(")
         .and_then(|s| s.strip_suffix(')'))
         .unwrap_or(raw);
-    let number = value.len() <= 32 && value.parse::<f64>().is_ok_and(f64::is_finite);
+    let value = value
+        .strip_prefix('"')
+        .and_then(|v| v.strip_suffix('"'))
+        .unwrap_or(value);
     let category = matches!(
         key,
         "binding"
@@ -69,6 +89,14 @@ fn field(name: &str, raw: &str, out: &mut Vec<String>) {
             | "point_source"
             | "format"
             | "phase"
+            | "stage"
+            | "profile"
+            | "scope"
+            | "diagnostic"
+            | "station"
+            | "metric"
+            | "metric_name"
+            | "target"
             | "backend"
             | "method"
             | "status"
@@ -78,23 +106,66 @@ fn field(name: &str, raw: &str, out: &mut Vec<String>) {
             | "solver"
             | "kind"
             | "state"
-    ) && identifier(value)
+    ) && allowed(value)
         && value.len() <= 56
         && !value.contains(':');
     let digest = matches!(
         key,
-        "binding" | "point_sha256" | "archive_sha256" | "output_sha256" | "result_sha256"
+        "binding"
+            | "point_sha256"
+            | "archive_sha256"
+            | "output_sha256"
+            | "result_sha256"
+            | "result_sha"
+            | "kernel_sha"
+            | "kernel_sha256"
+            | "real_trajectory_sha"
+            | "real_trajectory_sha256"
+            | "trajectory_sha"
+            | "trajectory_sha256"
+            | "actual_accepted_trajectory_sha256"
     ) && value.len() == 64
         && value.bytes().all(|b| b.is_ascii_hexdigit());
-    if number || category || digest || matches!(value, "true" | "false") {
-        out.push(format!("{name}={value}"));
+    if number(value) || category || digest || matches!(value, "true" | "false") {
+        if out.values.len() < MAX_FIELDS {
+            out.values.push(format!("{name}={value}"));
+        } else {
+            out.limited = true;
+        }
+    }
+}
+
+// Vectors must consist entirely of finite numbers. For record arrays apply the
+// same per-field policy recursively, preserving the index and every parent key.
+fn array(raw: &str, name: &str, depth: usize, out: &mut Fields) {
+    if !allowed(name) {
+        return;
+    }
+    let Ok(items) = serde_json::from_str::<Vec<&RawValue>>(raw) else {
+        return;
+    };
+    if items.is_empty() {
+        return;
+    }
+    if items.len() > MAX_VECTOR || out.values.len() >= MAX_FIELDS {
+        out.limited = true;
+        return;
+    }
+    if items.iter().all(|item| number(item.get())) {
+        let v = items.iter().map(|v| v.get()).collect::<Vec<_>>().join(",");
+        out.values.push(format!("{name}=[{v}]"));
+    } else if items.iter().all(|item| item.get().starts_with('{')) {
+        for (i, item) in items.iter().enumerate() {
+            flatten(item, &format!("{name}.{i}"), depth + 1, out);
+        }
     }
 }
 
 // Retain the original spelling of residuals, including trailing digits and
 // exponents. Converting JSON numbers to f64 and back can alter the last digit.
-fn flatten(v: &RawValue, name: &str, depth: usize, out: &mut Vec<String>) {
-    if depth > 5 || out.len() >= 96 {
+fn flatten(v: &RawValue, name: &str, depth: usize, out: &mut Fields) {
+    if depth > 8 || out.values.len() >= MAX_FIELDS {
+        out.limited = true;
         return;
     }
     let raw = v.get();
@@ -104,7 +175,7 @@ fn flatten(v: &RawValue, name: &str, depth: usize, out: &mut Vec<String>) {
                 return;
             };
             for (k, child) in map {
-                if !identifier(&k) {
+                if !allowed(&k) {
                     continue;
                 }
                 let key = if name.is_empty() {
@@ -120,7 +191,8 @@ fn flatten(v: &RawValue, name: &str, depth: usize, out: &mut Vec<String>) {
                 field(name, s, out);
             }
         }
-        Some(b'[') | None => {}
+        Some(b'[') => array(raw, name, depth, out),
+        None => {}
         _ => field(name, raw, out),
     }
 }
@@ -141,49 +213,145 @@ pub(crate) fn review_fields(line: &str) -> Option<String> {
     if top.len() > 256 {
         return None;
     }
-    let mut values = Vec::new();
+    let mut values = Fields::default();
     for (name, raw) in top {
         if raw.get().len() <= 96 && !raw.get().starts_with(['{', '[']) {
             flatten(raw, name, 1, &mut values);
         }
     }
-    (!values.is_empty()).then(|| values.join(" "))
+    (!values.values.is_empty()).then(|| values.values.join(" "))
 }
 
-fn measurements(line: &str) -> Option<String> {
+fn tag(s: &str) -> bool {
+    allowed(s)
+        && s.len() <= 48
+        && s.bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+}
+
+// An optional station/metric pair is a label, never a path. Restrict the
+// station to a short equipment code and the suffix to a metric identifier.
+fn label(s: &str) -> bool {
+    let Some((station, metric)) = s.split_once('/') else {
+        return false;
+    };
+    station.len() <= 12
+        && tag(station)
+        && station.bytes().any(|v| v.is_ascii_digit())
+        && metric.len() <= 32
+        && allowed(metric)
+        && metric
+            .bytes()
+            .all(|v| v.is_ascii_alphanumeric() || v == b'_')
+        && (metric == "metrics" || metric.ends_with("_metrics"))
+}
+
+fn pairs(mut rest: &str, out: &mut Fields) {
+    while !rest.is_empty() {
+        let (word, tail) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
+        let Some((name, raw)) = word.split_once('=') else {
+            rest = tail.trim_start();
+            continue;
+        };
+        let key = &rest[name.len() + 1..];
+        if key.starts_with('[') {
+            // Parse a whole vector, including spaces. Never interpret its
+            // contents as independent measurements.
+            let Some(end) = key.find(']') else { break };
+            array(&key[..=end], name, 0, out);
+            rest = key[end + 1..].trim_start_matches([',', ';', ' ', '\t']);
+        } else {
+            field(name, raw.trim_end_matches([',', ';']), out);
+            rest = tail.trim_start();
+        }
+    }
+}
+
+fn parse(line: &str, direct: bool) -> Option<String> {
+    let line = if direct {
+        line.strip_prefix("test ")
+            .and_then(|s| s.split_once(" ... "))
+            .map_or(line, |(_, v)| v)
+    } else {
+        line
+    };
+    let mut words = line.split_ascii_whitespace();
+    let first = words.next()?;
+    let tagged = tag(first);
+    // Uncaptured output from stdout/stderr is shared by all concurrently
+    // running tests. Only accept structured instrumentation, never prose.
+    if direct && !tagged && !line.starts_with('{') {
+        return None;
+    }
     if line.len() > 32_768 {
         return review_fields(line);
     }
     if diagnostics::private(line) || line.chars().any(char::is_control) {
         return None;
     }
-    let mut values = Vec::new();
-    let mut words = line.split_ascii_whitespace();
-    let first = words.next()?;
-    let tag = identifier(first)
-        && first.bytes().any(|b| b.is_ascii_uppercase())
-        && !first.bytes().any(|b| b.is_ascii_lowercase());
+    let mut values = Fields::default();
+    let station = words.next().filter(|s| tagged && label(s));
     if let Some(start) = line.find('{') {
         let prefix = line[..start].trim_end().trim_end_matches('=');
-        if !prefix.is_empty() && !identifier(prefix) {
+        if !prefix.is_empty()
+            && !identifier(prefix)
+            && !station.is_some_and(|s| prefix == format!("{first} {s}"))
+        {
             return None;
         }
         let obj: &RawValue = serde_json::from_str(&line[start..]).ok()?;
         flatten(obj, "", 0, &mut values);
-    } else {
-        for token in line.split_ascii_whitespace() {
-            if let Some((k, v)) = token.split_once('=') {
-                field(k, v.trim_end_matches([',', ';']), &mut values);
-            }
+        if direct
+            && !tagged
+            && !values.values.iter().any(|v| {
+                v.starts_with("stage=") || v.starts_with("phase=") || v.starts_with("diagnostic=")
+            })
+        {
+            return None;
         }
+    } else {
+        if direct
+            && !line[first.len()..]
+                .trim_start()
+                .split_ascii_whitespace()
+                .nth(usize::from(station.is_some()))
+                .is_some_and(|s| s.contains('='))
+        {
+            return None;
+        }
+        pairs(line, &mut values);
     }
-    if values.is_empty() {
+    if values.limited {
+        values.values.push("field_limit=true".into());
+    }
+    if values.values.is_empty() {
         return None;
     }
-    if tag {
-        values.insert(0, first.to_owned());
+    if let Some(s) = station {
+        values.values.insert(0, s.into());
     }
-    Some(values.join(" "))
+    if tagged {
+        values.values.insert(0, first.to_owned());
+    }
+    Some(values.values.join(" "))
+}
+
+#[cfg(test)]
+fn measurements(line: &str) -> Option<String> {
+    parse(line, false)
+}
+
+/// Last explicit progress record from an interrupted test. This is evidence
+/// about where it stopped, never a success or a completed measurement.
+pub(crate) fn last_progress(data: &str) -> Option<String> {
+    data.lines().rev().find_map(|line| {
+        let row = parse(line.trim(), true)?;
+        (row.len() <= 1400
+            && row
+                .split_ascii_whitespace()
+                .any(|v| v.starts_with("stage=") || v.starts_with("phase=")))
+        .then_some(row)
+    })
 }
 
 impl Capture {
@@ -191,29 +359,41 @@ impl Capture {
         self.rows.is_empty() && !self.limited
     }
 
-    // Only the named stdout sections emitted by --show-output on a verified
-    // passing group are eligible. Exclude the test list and summaries.
+    // Caller verifies the group before capture. Never guess a test name for
+    // direct writes, even when libtest happens to prefix one of its lines.
     pub fn add_group(&mut self, group: usize, log: &str) {
         let mut test = None;
+        let mut live = true;
+        let mut direct_rows = std::collections::HashSet::new();
         for line in log.lines() {
             if self.limited {
                 break;
             }
             let line = line.trim();
-            if let Some(name) = line
-                .strip_prefix("---- ")
-                .and_then(|s| s.strip_suffix(" stdout ----"))
-            {
+            if let Some(name) = line.strip_prefix("---- ").and_then(|s| {
+                s.strip_suffix(" stdout ----")
+                    .or_else(|| s.strip_suffix(" stderr ----"))
+            }) {
+                live = false;
                 test = Some(if identifier(name) { name } else { "test" });
                 continue;
             }
             if line == "successes:" || line == "failures:" || line.starts_with("test result:") {
+                live = false;
                 test = None;
             }
-            let Some(name) = test else { continue };
-            let Some(fields) = measurements(line) else {
+            if !live && test.is_none() {
+                continue;
+            }
+            let Some(fields) = parse(line, live) else {
                 continue;
             };
+            if live {
+                direct_rows.insert(fields.clone());
+            } else if direct_rows.remove(&fields) {
+                continue;
+            }
+            let name = test.unwrap_or("direct");
             let row = format!("g{group}/{name} {fields}");
             if self.used + row.len() + 2 > LIMIT {
                 self.limited = true;
@@ -230,6 +410,19 @@ impl Capture {
             text.push_str(" [摘要达到上限，其余输出已保存在本机]");
         }
         text
+    }
+
+    pub(crate) fn additional(mut self, report: &Value) -> Option<String> {
+        // Never resend the untrusted contents of an older serialized report.
+        // Diff against it using only rows reconstructed by the current parser.
+        if let Some(old) = report["metrics"]["rows"].as_array() {
+            let known = old
+                .iter()
+                .filter_map(Value::as_str)
+                .collect::<std::collections::HashSet<_>>();
+            self.rows.retain(|row| !known.contains(row.as_str()));
+        }
+        (!self.rows.is_empty()).then(|| self.body())
     }
 
     pub fn suffix(&self) -> String {
@@ -260,6 +453,139 @@ pub fn from_report(report: &Value, notice: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn direct_instrumentation_is_group_scoped_and_redacted() {
+        let mut data = Capture::default();
+        let log = r#"running 2 tests
+test cold ... TRACE_PHASE row=25 phase=run status=begin elapsed_ms=0
+TRACE_TRACE C:\Users\example\notes.jsonl
+other text value=999
+secret=331
+TRACE_PHASE phase=bad command=hello
+OBS {"stage":"advance","internal_ns":98,"status":"completed","data":{"traces":[{"clone_ns":51,"drop_ns":12},{"clone_ns":24,"drop_ns":8}],"amps":[1.0200,0,-2.1e-30],"tokenless":0},"elapsed_ns":104}
+OBS {"stage":"advance","internal_ns":98,"status":"completed","data":{"traces":[{"clone_ns":51,"drop_ns":12},{"clone_ns":24,"drop_ns":8}],"amps":[1.0200,0,-2.1e-30]},"elapsed_ns":104}
+{"stage":"steady","status":"completed","duration_ns":301}
+test other ... ok
+successes:
+---- cold stdout ----
+TRACE_PHASE row=25 phase=run status=begin elapsed_ms=0
+---- other stderr ----
+MEASURE residual=1.75e-018
+successes:
+test result: ok. 2 passed; 0 failed; 0 ignored;
+"#;
+        data.add_group(2, log);
+        let text = data.body();
+        for expected in [
+            "g2/direct TRACE_PHASE row=25",
+            "data.traces.0.clone_ns=51",
+            "data.traces.1.drop_ns=8",
+            "data.amps=[1.0200,0,-2.1e-30]",
+            "stage=advance",
+            "stage=steady",
+            "g2/other MEASURE residual=1.75e-018",
+        ] {
+            assert!(text.contains(expected), "{expected} missing: {text}");
+        }
+        assert_eq!(text.matches("phase=run").count(), 1);
+        for bad in [
+            "secret",
+            "tokenless",
+            "999",
+            "bad",
+            "Users",
+            "notes.jsonl",
+            "command",
+        ] {
+            assert!(!text.contains(bad), "{text}")
+        }
+    }
+
+    #[test]
+    fn typed_endpoints_labels_and_receipt_digests() {
+        let sha = "c4".repeat(32);
+        let line = format!(
+            r#"OBS M0/average_metrics endpoint_ac_v=[1.20, -2, 3.66e+01] endpoint_ac_i=[3.0,1,-4] kernel_sha="{sha}" result_sha="{sha}" real_trajectory_sha="{sha}" raw_sha="{sha}" private.kernel_sha={sha} tokenless_note=false"#
+        );
+        let line = line.split(" tokenless_note").next().unwrap();
+        let row = measurements(line).unwrap();
+        assert_eq!(row,format!("OBS M0/average_metrics endpoint_ac_v=[1.20,-2,3.66e+01] endpoint_ac_i=[3.0,1,-4] kernel_sha={sha} result_sha={sha} real_trajectory_sha={sha}"));
+        assert_eq!(
+            measurements("OBS M1/native_metrics v=[-1,0,1]").unwrap(),
+            "OBS M1/native_metrics v=[-1,0,1]"
+        );
+        assert_eq!(measurements(r#"OBS {"samples":["C:\\me",1],"private":{"coords":[7,9]},"signal":[true,2],"v":[3,4]}"#).unwrap(),"OBS v=[3,4]");
+        assert_eq!(
+            measurements("OBS C:/tmp profile=C:/tmp secret_path=123"),
+            None
+        );
+        assert_eq!(measurements("OBS field=[3,NaN] nonce=[2,3]"), None);
+        assert_eq!(
+            measurements("OBS row=9 account.id=[0,1] session.foo=2").unwrap(),
+            "OBS row=9"
+        );
+    }
+
+    #[test]
+    fn progress_is_only_a_sanitized_stage() {
+        let log="test one ... STAGE phase=run status=begin\nTRACE path=C:\\tmp\nLOCALACK1 xx stage=bad\nOBS phase=bad password=test\n";
+        assert_eq!(
+            last_progress(log).as_deref(),
+            Some("STAGE phase=run status=begin")
+        );
+        assert_eq!(last_progress("plain phase=dont\nvalue=1"), None);
+    }
+
+    // Read-only operator regression. No raw logs or project paths are emitted.
+    #[test]
+    #[ignore = "set DOT_TEST_EVIDENCE to a verified local evidence directory"]
+    fn replay_verified_groups() {
+        let root = std::path::PathBuf::from(std::env::var_os("DOT_TEST_EVIDENCE").unwrap());
+        let tests = optimize::read(&root.join("tests.json"));
+        let mut data = Capture::default();
+        for (i, g) in tests["groups"].as_array().unwrap().iter().enumerate() {
+            let name = format!("test-{i}.log");
+            let retry = root.join(format!("retry-{name}"));
+            let log = fs::read_to_string(if retry.is_file() {
+                retry
+            } else {
+                root.join(name)
+            })
+            .unwrap();
+            let (passed, ignored) =
+                build::counts(&log, g["exit"].as_u64().unwrap() as u32).unwrap();
+            assert!(passed > 0 && g["passed"] == passed && g["ignored"] == ignored);
+            data.add_group(i + 1, &log);
+        }
+        let body = data.body();
+        assert!(!data.limited);
+        assert_eq!(
+            from_report(&json!({"metrics":data}), &data.suffix()).unwrap(),
+            body
+        );
+        for item in std::env::var("DOT_TEST_FIELDS").unwrap().split('|') {
+            assert!(body.contains(item), "missing expected measurement: {item}");
+        }
+        for s in [
+            "C:\\",
+            "AppData",
+            "LOCALACK1",
+            "DOTREV1",
+            "authorization=",
+            ".jsonl",
+            "session_id",
+            "field_limit=true",
+        ] {
+            assert!(!body.contains(s), "unexpected export field: {s}")
+        }
+        println!(
+            "groups={} rows={} bytes={} fields checked",
+            tests["groups"].as_array().unwrap().len(),
+            data.rows.len(),
+            body.len()
+        );
+    }
+
     #[test]
     fn structured_and_scalar_output_only() {
         let mut data = Capture::default();
@@ -348,9 +674,9 @@ test result: ok. 1 passed; 0 failed; 0 ignored;
         let mut data = Capture::default();
         data.add_group(
             1,
-            &format!("---- test stdout ----\n{}", "value=2.154\n".repeat(1500)),
+            &format!("---- test stdout ----\n{}", "value=2.154\n".repeat(5000)),
         );
-        assert!(data.limited && data.body().len() < 12_150);
+        assert!(data.limited && data.body().len() < LIMIT + 150);
         assert!(data.suffix().contains("metrics_detail="));
         let mut report = json!({"metrics":data});
         report["metrics"]["rows"][0] = json!("new content");

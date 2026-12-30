@@ -77,7 +77,7 @@ pub(super) fn request(l: &mut Ledger, q: &Value, line: &str) {
     }
 }
 
-fn extract(root: &Path, j: &Record) -> String {
+pub(super) fn extract(root: &Path, j: &Record) -> String {
     let ev = root.join("evidence").join(&j.id);
     let ev = if j.notice.contains(" FAST_SCREEN ")
         || (j.outcome == "timeout" && !ev.join("spec.json").exists() && ev.join("screen").is_dir())
@@ -105,15 +105,32 @@ fn extract(root: &Path, j: &Record) -> String {
             "RELEASE"
         };
         let done = tests["groups"].as_array().map_or(0, Vec::len);
-        let test = ev.join(format!("test-{done}.log"));
+        let retry = ev.join(format!("retry-test-{done}.log"));
+        let test = if retry.is_file() {
+            retry
+        } else {
+            ev.join(format!("test-{done}.log"))
+        };
         let stage = if test.is_file() {
-            let first = read_str(test)
+            let data = read_str(test);
+            let first = data
                 .lines()
                 .rev()
-                .find_map(|line| line.strip_prefix("test ")?.strip_suffix(" ... "))
+                .find_map(|line| {
+                    line.strip_prefix("test ")?
+                        .split_once(" ... ")
+                        .map(|(name, _)| name)
+                })
+                .filter(|s| {
+                    s.bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"_:-.".contains(&b))
+                })
                 .map(|s| diagnostics::clean(s, 96))
                 .unwrap_or_default();
-            format!("test group={} {first}", done + 1)
+            let last = success::last_progress(&data)
+                .map(|line| format!(" last_progress={line}"))
+                .unwrap_or_default();
+            format!("test group={} {first}{last}", done + 1)
         } else if ev.join("build.log").exists() {
             "build".into()
         } else if ev.join("check.log").exists() {
@@ -135,6 +152,7 @@ fn extract(root: &Path, j: &Record) -> String {
     let mut left = 32_000usize;
     let mut overflow = false;
     let mut add = |label: String, log: String| {
+        let progress = success::last_progress(&log);
         let log = diagnostics::failures_only(&log);
         let mut fact = diagnostics::expanded(&log, covered);
         if fact.is_empty() {
@@ -142,6 +160,10 @@ fn extract(root: &Path, j: &Record) -> String {
             if !brief.is_empty() && !covered.contains(&brief) {
                 fact = brief;
             }
+        }
+        if let Some(progress) = progress.filter(|s| !covered.contains(s) && !fact.contains(s)) {
+            fact.push_str(" last_progress=");
+            fact.push_str(&progress);
         }
         if fact.is_empty() {
             return;
@@ -192,12 +214,15 @@ fn extract(root: &Path, j: &Record) -> String {
 
 const PAGE: usize = 1550;
 fn pages(j: &Record, data: &str) -> Vec<String> {
+    packets(j, data, PAGE)
+}
+fn packets(j: &Record, data: &str, size: usize) -> Vec<String> {
     let mut rest = data;
     let mut chunks = Vec::new();
     while !rest.is_empty() {
         let end = rest
             .char_indices()
-            .nth(PAGE)
+            .nth(size)
             .map(|(n, _)| n)
             .unwrap_or(rest.len());
         let mut cut = end;
@@ -228,6 +253,27 @@ fn pages(j: &Record, data: &str) -> Vec<String> {
 
 fn tag(line: &str) -> String {
     transfer::object_id(line.as_bytes())[..16].to_owned()
+}
+
+// The desktop de-duplicates by (object, page, total). A second, different
+// set must not alias the initial automatic detail for the same object.
+pub(super) fn supplement(source: &Record, body: &str) -> Record {
+    let mut j = source.clone();
+    let mut lines = pages(&j, body);
+    if lines.len() == source.detail_page && !lines.is_empty() {
+        lines = packets(
+            &j,
+            body,
+            (body.chars().count() / (lines.len() + 1)).clamp(1, PAGE / 2),
+        );
+    }
+    j.detail_tags = lines.iter().map(|s| tag(s)).collect();
+    j.detail_cache = Some(lines);
+    j.detail_page = 0;
+    j.detail_pending = true;
+    j.detail_sent = false;
+    j.detail_requested = false;
+    j
 }
 
 pub(super) fn confirm(j: &mut Record, q: &Value, msg: &str) {
@@ -489,7 +535,7 @@ mod tests {
             1,
             &format!(
                 "---- sample stdout ----\n{}",
-                "residual=0.000001 rows=21\n".repeat(210)
+                "residual=0.000001 rows=21\n".repeat(1050)
             ),
         );
         let test_report = json!({"metrics":metrics});
@@ -505,7 +551,7 @@ mod tests {
         assert!(text.is_empty());
         l.jobs[0].sent = 81;
         let mut accumulated = String::new();
-        for _ in 0..8 {
+        for _ in 0..20 {
             text.clear();
             append(&root, &mut l, &q, &mut text);
             assert!(text.contains("LOCALDETAIL1") && text.len() < 6800);
@@ -538,6 +584,31 @@ mod tests {
         append(&root, &mut l, &q, &mut text);
         assert!(text.is_empty());
     }
+    #[test]
+    fn automatic_timeout_detail_retains_progress_without_success_claim() {
+        let (mut l, q, id) = fixture();
+        let dir = env::temp_dir().join(format!("timeout-trace-{}-{}", std::process::id(), now()));
+        let ev = dir.join("evidence").join(&id).join("screen");
+        fs::create_dir_all(&ev).unwrap();
+        fs::write(
+            ev.join("test-0.log"),
+            "test alpha ... STAGE row=3 phase=run status=begin\nTRACE secret=12\n",
+        )
+        .unwrap();
+        let j = &mut l.jobs[0];
+        j.outcome = "timeout".into();
+        j.notice = "TIMEOUT".into();
+        j.detail_pending = true;
+        let mut text = String::new();
+        append(&dir, &mut l, &q, &mut text);
+        assert!(
+            text.contains("TIMEOUT FAST_SCREEN")
+                && text.contains("last_progress=STAGE row=3 phase=run status=begin")
+        );
+        assert!(!text.contains("PASS") && !text.contains("secret"));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn old_success_and_timeouts_are_not_silently_treated_as_failures() {
         let root = env::temp_dir().join(format!("old-success-{}-{}", std::process::id(), now()));

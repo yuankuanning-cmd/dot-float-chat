@@ -6,6 +6,8 @@ mod demand;
 mod details;
 mod forecast;
 mod progress;
+mod upgrade;
+pub(crate) use upgrade::Recovery;
 
 const LOCAL: &str = "【本机计算】";
 mod policy;
@@ -721,6 +723,7 @@ fn collect(root: &Path, l: &mut Ledger, run: &mut Running) -> Result<()> {
                     "ERROR"
                 };
                 j.outcome = code.to_ascii_lowercase();
+                j.detail_pending = code == "TIMEOUT";
                 j.notice = format!("LOCALRESULT1 {} {} {code} {}", j.key, j.id, reason);
             }
         }
@@ -749,11 +752,17 @@ pub(super) fn relay_during_upgrade(root: &Path, dir: &Path, q: &Value) -> Result
             .as_str()
             .is_some_and(|s| s.contains("LOCALRESULT1 "))
     {
-        publish(root, dir, &mut l, q)?;
+        publish(root, dir, &mut l, q, None)?;
     }
     Ok(())
 }
-fn publish(root: &Path, dir: &Path, l: &mut Ledger, q: &Value) -> Result<()> {
+fn publish(
+    root: &Path,
+    dir: &Path,
+    l: &mut Ledger,
+    q: &Value,
+    recovery: Option<&mut Recovery>,
+) -> Result<()> {
     let existing = q["ParallelReminder"].as_str().unwrap_or("");
     let base = existing
         .split(LOCAL)
@@ -813,6 +822,9 @@ fn publish(root: &Path, dir: &Path, l: &mut Ledger, q: &Value) -> Result<()> {
         }
     }
     details::append(root, l, q, &mut text);
+    if let Some(extra) = recovery {
+        extra.append(root, q, l, &mut text);
+    }
     // Results and recovery payloads take priority over speculative work.
     let request = l.demand.message(&demand::candidates(q, l));
     if !request.is_empty() && text.chars().count() + request.chars().count() + 1 < 6800 {
@@ -890,6 +902,7 @@ fn select_slot(
 type Prefetch = (String, thread::JoinHandle<Result<(String, String)>>);
 #[derive(Default)]
 struct Dispatch {
+    recovery: Recovery,
     fetch: Option<Prefetch>,
     last_heavy: u64,
     sweep: cache::Sweep,
@@ -1104,7 +1117,8 @@ fn tick(
     let settings = desktop::limits();
     let (rows, next) = transfer::mirror(dir, l.offset)?;
     for row in &rows {
-        observe(l, &q, row)
+        observe(l, &q, row);
+        dispatch.recovery.observe(&q, row);
     }
     l.offset = next;
     let mut used = run.keys().copied().collect::<Vec<_>>();
@@ -1355,7 +1369,7 @@ fn tick(
             dir,
         );
         sync_changes(dir, &q, l)?;
-        publish(root, dir, l, &q)?;
+        publish(root, dir, l, &q, Some(&mut dispatch.recovery))?;
     } else {
         l.demand.update(now(), false, &[]);
     }
@@ -1378,9 +1392,9 @@ fn tick(
         .jobs
         .iter()
         .filter(|j| j.detail_pending && details::current(&q, j))
-        .count();
+        .count() + dispatch.recovery.pending(&q);
     let status = json!({"updated":now(),"pid":std::process::id(),"limit":"adaptive","resource":holding,"hold_reason":reason,
-        "detail_pending":supplements,"success_protocol":1,
+        "detail_pending":supplements,"success_protocol":1,"measurement_version":2,
         "demand":{"state":l.demand.state(),"sent":l.demand.sent,"blocked":l.demand.blocked,"pending":l.demand.pending},
         "last_partial_push":l.partial_pushes.last(),"partial_push_count":l.partial_pushes.len(),
         "memory":{"reserve_mib":reserve,"growth_mib":growth.physical,"commit_growth_mib":growth.commit,
@@ -1422,6 +1436,9 @@ fn tick(
     Ok(stopping && run.is_empty() && dispatch.fetch.is_none() && !dispatch.sweep.busy())
 }
 pub fn serve(root: &Path) -> Result<()> {
+    serve_upgraded(root, Recovery::default())
+}
+pub fn serve_upgraded(root: &Path, recovery: Recovery) -> Result<()> {
     ensure!(!build::reparse(root)?, "root must not be a junction");
     fs::create_dir_all(root.join("runtime"))?;
     ensure!(
@@ -1446,7 +1463,10 @@ pub fn serve(root: &Path) -> Result<()> {
     let q = transfer::queue(&dir)?;
     let mut ledger = initial(root, &dir, &q)?;
     progress::backfill(&mut ledger, &q, &dir);
-    let mut last = Dispatch::default();
+    let mut last = Dispatch {
+        recovery,
+        ..Default::default()
+    };
     let mut check_ui = Instant::now();
     loop {
         match tick(root, &dir, &mut ledger, &mut run, clock.sample(), &mut last) {

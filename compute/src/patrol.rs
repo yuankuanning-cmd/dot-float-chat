@@ -232,6 +232,7 @@ pub fn serve_when_idle(root: &Path, old: &str, predecessor: Option<u32>) -> Resu
         .truncate(false)
         .open(rt.join("stage.lock"))?;
     lease.try_lock().context("upgrade already pending")?;
+    let mut measurements = host::Recovery::start(&initial, &dir);
     loop {
         let s = file(&rt.join("status.json"));
         let w = file(&rt.join("watch.json"));
@@ -255,6 +256,15 @@ pub fn serve_when_idle(root: &Path, old: &str, predecessor: Option<u32>) -> Resu
                         let _=save(&rt.join("stage-relay-error.txt"), e.to_string().as_bytes());
                     }
                 }
+            }
+        }
+        if s["pid"] == pid
+            && fresh(&rt.join("status.json"), 15)
+            && !rt.join("PAUSE").exists()
+            && busy(&rt)
+        {
+            if let Err(e) = measurements.poll(root, &dir) {
+                let _ = save(&rt.join("stage-relay-error.txt"), e.to_string().as_bytes());
             }
         }
         if s["pid"] == pid
@@ -288,7 +298,8 @@ pub fn serve_when_idle(root: &Path, old: &str, predecessor: Option<u32>) -> Resu
                     if handoff(root, &dir, &s, old, true, None).is_ok() {
                         drop(gate);
                         drop(lease);
-                        return host::serve(root);
+                        measurements.seal();
+                        return host::serve_upgraded(root, measurements);
                     }
                 }
             }
