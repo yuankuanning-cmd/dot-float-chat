@@ -109,7 +109,28 @@ fn compact_failure_keeps_location_but_no_private_data() {
     assert!(!missing.to_string().contains("badkey"));
 }
 
-fn private(line: &str) -> bool {
+/// Keep a passing test's stderr and measurements out of mixed-suite failures.
+pub(crate) fn failures_only(log: &str) -> std::borrow::Cow<'_, str> {
+    if !log.contains("successes:") {
+        return log.into();
+    }
+    let mut skip = false;
+    let mut result = String::new();
+    for line in log.split_inclusive('\n') {
+        match line.trim_end() {
+            "successes:" => skip = true,
+            "failures:" => skip = false,
+            s if s.starts_with("test result:") => skip = false,
+            _ => {}
+        }
+        if !skip {
+            result.push_str(line);
+        }
+    }
+    result.into()
+}
+
+pub(crate) fn private(line: &str) -> bool {
     let low = line.to_ascii_lowercase();
     [
         "password",
@@ -573,6 +594,14 @@ pub fn failure(log: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn unrelated_success_is_not_a_failure_diagnostic() {
+        let log = "test a ... ok\ntest b ... FAILED\nsuccesses:\r\n---- a stdout ----\r\nError: expected 1\nsuccesses:\n a\nfailures:\n---- b stdout ----\nError: actual 2\ntest result: FAILED\n";
+        let data = super::failures_only(log);
+        assert!(!data.contains("expected 1"));
+        assert!(data.contains("Error: actual 2"));
+        assert!(data.contains("test b ... FAILED"));
+    }
     use super::*;
     #[test]
     fn direct_record_can_share_a_line_with_an_outer_error() {

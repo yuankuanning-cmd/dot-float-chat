@@ -9,7 +9,7 @@ mod progress;
 
 const LOCAL: &str = "【本机计算】";
 mod policy;
-const NOTE:&str="已推提交优先 DOTREV1 任务号 40位提交号 目标 过滤词。未提交补丁先做只读 Rust 语法检查，再发 DOTJOB1 任务号 对象号，默认先快测再正式。DOTFAST1 仅快测。紧急单末尾加 P0，普通 P1。相同源码和宿主用逗号合并过滤词。整项验收通过再发 PUSHED，子项 PARTIAL_PUSH。结果单行 LOCALACK1 完整对象号。ENV_ERROR 先排环境，TIMEOUT 先查耗时。缺细节用 LOCALDETAIL1 任务号 对象号。已停工等外证用 DOTWAIT1 任务号 EXTERNAL，恢复用 DOTRESUME1 任务号。发单受阻 DOTBLOCK1 AUTH、WORKTREE 或 SENDER，恢复 DOTOK1。重置 LOCALRESET1。";
+const NOTE:&str="已推提交优先 DOTREV1 任务号 40位提交号 目标 过滤词。未提交补丁先做只读 Rust 语法检查，再发 DOTJOB1 任务号 对象号，默认先快测再正式。DOTFAST1 仅快测。紧急单末尾加 P0，普通 P1。相同源码和宿主用逗号合并过滤词。整项验收通过再发 PUSHED，子项 PARTIAL_PUSH。结果单行 LOCALACK1 完整对象号。ENV_ERROR 先排环境，TIMEOUT 先查耗时。成功测试用键值或 JSON 输出实测量，长摘要自动分页，等明细齐再收口。缺细节用 LOCALDETAIL1 任务号 对象号。已停工等外证用 DOTWAIT1 任务号 EXTERNAL，恢复用 DOTRESUME1 任务号。发单受阻 DOTBLOCK1 AUTH、WORKTREE 或 SENDER，恢复 DOTOK1。重置 LOCALRESET1。";
 #[derive(Default, Serialize, Deserialize, Clone)]
 struct Record {
     key: String,
@@ -549,6 +549,7 @@ fn work(
             } else {
                 notice
             };
+            let notice = format!("{notice}{}", r.metrics.suffix());
             Ok((if j.fast { "fast_ok" } else { "pass" }.into(), notice))
         }
         Err(e) => {
@@ -693,7 +694,9 @@ fn collect(root: &Path, l: &mut Ledger, run: &mut Running) -> Result<()> {
         };
         match result {
             Ok((out, msg)) => {
-                j.detail_pending = out == "fail" && !msg.contains("diag=");
+                j.detail_pending = (out == "fail" && !msg.contains("diag="))
+                    || (matches!(out.as_str(), "pass" | "fast_ok")
+                        && msg.contains(" metrics_detail="));
                 j.outcome = out;
                 j.notice = msg;
             }
@@ -1371,7 +1374,13 @@ fn tick(
         .iter()
         .filter(|j| j.finished > 0 && j.sent == 0 && !j.notice.is_empty())
         .count();
+    let supplements = l
+        .jobs
+        .iter()
+        .filter(|j| j.detail_pending && details::current(&q, j))
+        .count();
     let status = json!({"updated":now(),"pid":std::process::id(),"limit":"adaptive","resource":holding,"hold_reason":reason,
+        "detail_pending":supplements,"success_protocol":1,
         "demand":{"state":l.demand.state(),"sent":l.demand.sent,"blocked":l.demand.blocked,"pending":l.demand.pending},
         "last_partial_push":l.partial_pushes.last(),"partial_push_count":l.partial_pushes.len(),
         "memory":{"reserve_mib":reserve,"growth_mib":growth.physical,"commit_growth_mib":growth.commit,
@@ -1390,6 +1399,7 @@ fn tick(
         && !dispatch.sweep.busy()
         && total == 0
         && wait == 0
+        && supplements == 0
         && !l.jobs.iter().any(|j| j.ack == 0 && !j.notice.is_empty())
     {
         let s = q["ParallelReminder"].as_str().unwrap_or("");

@@ -743,6 +743,7 @@ pub fn execute(
         ignored: 0,
         tests_ms: 0,
         groups: vec![],
+        metrics: success::Capture::default(),
     };
     let mut bad = BTreeMap::<String, Vec<String>>::new();
     let mut failures = Vec::new();
@@ -752,7 +753,13 @@ pub fn execute(
         } else {
             2
         };
-        let mut a = vec![format!("--test-threads={threads}"), "--color=never".into()];
+        // Keep successful stdout grouped by test, including in parallel suites.
+        // libtest still owns the final status line used by counts().
+        let mut a = vec![
+            format!("--test-threads={threads}"),
+            "--color=never".into(),
+            "--show-output".into(),
+        ];
         if f != "ALL" {
             a.push(f.to_string());
         }
@@ -780,7 +787,11 @@ pub fn execute(
         report.passed += passed;
         report.ignored += ignored;
         report.tests_ms += elapsed;
+        if passed > 0 {
+            report.metrics.add_group(i + 1, &data);
+        }
         if passed == 0 {
+            let data = diagnostics::failures_only(&data);
             let examples = data
                 .lines()
                 .filter_map(|s| s.strip_prefix("test ")?.strip_suffix(" ... FAILED"))
@@ -821,7 +832,7 @@ pub fn execute(
     );
     Ok(report)
 }
-fn counts(data: &str, exit: u32) -> Option<(u64, u64)> {
+pub(crate) fn counts(data: &str, exit: u32) -> Option<(u64, u64)> {
     if exit != 0 {
         return None;
     }
@@ -844,6 +855,8 @@ pub struct Report {
     pub ignored: u64,
     pub tests_ms: u64,
     pub groups: Vec<Value>,
+    #[serde(skip_serializing_if = "success::Capture::is_empty")]
+    pub metrics: success::Capture,
 }
 fn safe(s: &str) -> String {
     s.chars()

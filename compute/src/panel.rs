@@ -93,6 +93,9 @@ pub fn render(root: &Path, js: &Value) -> Value {
     rows.push(format!(
         "待回传 {waiting}      已发 {sent}      Dot 已确认 {ack}"
     ));
+    if let Some(n) = js["detail_pending"].as_u64().filter(|n| *n > 0) {
+        rows.push(format!("补充数据待发 {n} 份"));
+    }
     if let Some(budget) = js["memory"]["available_for_jobs_mib"].as_u64() {
         let why = match js["hold_reason"].as_str() {
             Some("cpu") => "等待 CPU",

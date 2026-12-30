@@ -80,7 +80,11 @@ fn fixture_worker() -> Result<()> {
         let s = json!({"pid":std::process::id(),"updated":tick,"queued":0,"waiting":0,
             "active":if active{json!([{"slot":1}])}else{json!([])},
             "delivered":0,"ack":0,"resource":if paused{"paused"}else{"ready"}});
-        fs::write(rt.join("status.json"), s.to_string())?;
+        // Match the host's atomic status publication. A truncate-and-write
+        // leaves a window where the staged reader sees a missing PID.
+        let tmp = rt.join("worker-status.part");
+        fs::write(&tmp, s.to_string())?;
+        fs::rename(tmp, rt.join("status.json"))?;
         tick += 1;
         sleep(Duration::from_millis(300));
     }

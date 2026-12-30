@@ -63,7 +63,18 @@ fn other_project() -> Result<()> {
     let file = p.join("engine/src/lib.rs");
     fs::write(&file, "pub fn temp()->i32{31}\n")?;
     fs::write(p.join("engine/src/main.rs"), "fn main(){}\n")?;
-    fs::write(p.join("engine/tests/station.rs"),"#[test] fn low(){assert!(weather_engine::temp()>25)}\n#[test] fn high(){assert_eq!(weather_engine::temp(),32)}\n#[test] fn breaking(){assert_eq!(weather_engine::temp(),33)}\n")?;
+    fs::write(
+        p.join("engine/tests/station.rs"),
+        r#"
+#[test] fn low(){
+    println!("OBS temperature={} residual=1.25e-12",weather_engine::temp());
+    println!("secret=hidden temperature=999");
+    assert!(weather_engine::temp()>25)
+}
+#[test] fn high(){assert_eq!(weather_engine::temp(),32)}
+#[test] fn breaking(){assert_eq!(weather_engine::temp(),33)}
+"#,
+    )?;
     ensure!(
         win::hidden("cargo")
             .args(["generate-lockfile", "--offline"])
@@ -99,8 +110,14 @@ fn other_project() -> Result<()> {
     assert!(!wire::profile().accepts("desktop/board"));
     let a = run("low", false, false, 1)?;
     assert!(a.passed == 1 && !a.fast && !a.reused);
+    assert_eq!(
+        a.metrics.body(),
+        "g1/low OBS temperature=32 residual=1.25e-12"
+    );
+    assert!(a.metrics.suffix().starts_with(" metrics=["));
     let b = run("high", false, true, 2)?;
     assert!(b.reused && b.passed == 1 && b.build_s == 0 && a.tree == b.tree);
+    assert!(b.metrics.is_empty());
     let fail = run("breaking", false, true, 3).unwrap_err().to_string();
     assert!(
         fail.contains("left: 32") && fail.contains("right: 33"),
@@ -119,21 +136,36 @@ fn other_project() -> Result<()> {
     assert!(!d.fast && !d.reused && d.passed == 2);
     // A real screened patch must promote exactly once. A red group must not
     // start release or lose the independently passing group in the receipt.
-    let combined=|filters:&str, n:u8| -> Result<_> {
-        let body=format!("DOTPATCH1 WEATHER_21 {base} weather/station {filters} {n}\n{diff}");
-        let id=transfer::object_id(body.as_bytes());
-        let ev=root.join("evidence").join(&id);
+    let combined = |filters: &str, n: u8| -> Result<_> {
+        let body = format!("DOTPATCH1 WEATHER_21 {base} weather/station {filters} {n}\n{diff}");
+        let id = transfer::object_id(body.as_bytes());
+        let ev = root.join("evidence").join(&id);
         fs::create_dir_all(&ev)?;
-        fs::write(ev.join("candidate.patch"),body)?;
-        let result=host::exercise_screen(root,&id)?;
-        Ok((result,ev))
+        fs::write(ev.join("candidate.patch"), body)?;
+        let result = host::exercise_screen(root, &id)?;
+        Ok((result, ev))
     };
-    let ((out,msg),ev)=combined("low,high",31)?;
-    ensure!(out=="pass" && msg.contains("1=PASS") && msg.contains("2=PASS") &&
-        ev.join("screen-pass.json").is_file() && ev.join("tests.json").is_file(),"{msg}");
-    let ((out,msg),ev)=combined("low,breaking",32)?;
-    ensure!(out=="fail" && msg.contains("FAST_SCREEN") && msg.contains("1=PASS,2=FAIL") &&
-        msg.contains("assertion_line") && !ev.join("build.log").exists(),"{msg}");
+    let ((out, msg), ev) = combined("low,high", 31)?;
+    ensure!(
+        out == "pass"
+            && msg.contains("1=PASS")
+            && msg.contains("2=PASS")
+            && msg.contains("temperature=32")
+            && !msg.contains("hidden")
+            && !msg.contains("temperature=999")
+            && ev.join("screen-pass.json").is_file()
+            && ev.join("tests.json").is_file(),
+        "{msg}"
+    );
+    let ((out, msg), ev) = combined("low,breaking", 32)?;
+    ensure!(
+        out == "fail"
+            && msg.contains("FAST_SCREEN")
+            && msg.contains("1=PASS,2=FAIL")
+            && msg.contains("assertion_line")
+            && !ev.join("build.log").exists(),
+        "{msg}"
+    );
     assert!(root.join("slot-1/phase.txt").is_file() && !root.join("slot-1/src").exists());
     assert!(fs::read_dir(root.join("evidence"))?
         .flatten()

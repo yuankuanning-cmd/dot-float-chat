@@ -1,7 +1,7 @@
 //! Send missing evidence in order. An evidence receipt cannot resume a task.
 use super::*;
 
-fn current(q: &Value, j: &Record) -> bool {
+pub(super) fn current(q: &Value, j: &Record) -> bool {
     !j.instance.is_empty()
         && wire::oid(&j.id)
         && wire::key(&j.key)
@@ -13,6 +13,13 @@ fn current(q: &Value, j: &Record) -> bool {
                     && t["Exclusive"] != true
             })
         })
+}
+
+fn supported(j: &Record) -> bool {
+    matches!(
+        j.outcome.as_str(),
+        "pass" | "fast_ok" | "fail" | "env_error" | "timeout"
+    )
 }
 
 pub(super) fn request(l: &mut Ledger, q: &Value, line: &str) {
@@ -54,7 +61,7 @@ pub(super) fn request(l: &mut Ledger, q: &Value, line: &str) {
             && key.is_none_or(|k| k == j.key)
             && j.finished != 0
             && j.sent != 0
-            && matches!(j.outcome.as_str(), "fail" | "env_error")
+            && supported(j)
             && !j.detail_sent
             && current(q, j)
     }) else {
@@ -72,12 +79,53 @@ pub(super) fn request(l: &mut Ledger, q: &Value, line: &str) {
 
 fn extract(root: &Path, j: &Record) -> String {
     let ev = root.join("evidence").join(&j.id);
-    let ev = if j.notice.contains(" FAST_SCREEN ") {
+    let ev = if j.notice.contains(" FAST_SCREEN ")
+        || (j.outcome == "timeout" && !ev.join("spec.json").exists() && ev.join("screen").is_dir())
+    {
         ev.join("screen")
     } else {
         ev
     };
     let tests = optimize::read(&ev.join("tests.json"));
+    if matches!(j.outcome.as_str(), "pass" | "fast_ok") {
+        let stage = if j.fast { "FAST_ONLY" } else { "RELEASE" };
+        if let Some(body) = success::from_report(&tests, &j.notice) {
+            return format!("{stage} {body}");
+        }
+        return format!(
+            "{stage} 本次无可核实的成功测试指标，未留存或被过滤的量不能当作零或已确认。"
+        );
+    }
+    if j.outcome == "timeout" {
+        let phase = if ev.ends_with("screen") {
+            "FAST_SCREEN"
+        } else if j.fast {
+            "FAST_ONLY"
+        } else {
+            "RELEASE"
+        };
+        let done = tests["groups"].as_array().map_or(0, Vec::len);
+        let test = ev.join(format!("test-{done}.log"));
+        let stage = if test.is_file() {
+            let first = read_str(test)
+                .lines()
+                .rev()
+                .find_map(|line| line.strip_prefix("test ")?.strip_suffix(" ... "))
+                .map(|s| diagnostics::clean(s, 96))
+                .unwrap_or_default();
+            format!("test group={} {first}", done + 1)
+        } else if ev.join("build.log").exists() {
+            "build".into()
+        } else if ev.join("check.log").exists() {
+            "check".into()
+        } else {
+            "unknown".into()
+        };
+        return format!(
+            "TIMEOUT {phase} stage={stage} completed_groups={done} elapsed_s={}",
+            j.finished.saturating_sub(j.started)
+        );
+    }
     let mut details = BTreeMap::<String, Vec<String>>::new();
     let covered = if j.detail_requested {
         ""
@@ -87,6 +135,7 @@ fn extract(root: &Path, j: &Record) -> String {
     let mut left = 32_000usize;
     let mut overflow = false;
     let mut add = |label: String, log: String| {
+        let log = diagnostics::failures_only(&log);
         let mut fact = diagnostics::expanded(&log, covered);
         if fact.is_empty() {
             let brief = diagnostics::failure(&log);
@@ -182,11 +231,7 @@ fn tag(line: &str) -> String {
 }
 
 pub(super) fn confirm(j: &mut Record, q: &Value, msg: &str) {
-    if j.detail_sent
-        || !matches!(j.outcome.as_str(), "fail" | "env_error")
-        || j.sent == 0
-        || !current(q, j)
-    {
+    if j.detail_sent || !supported(j) || j.sent == 0 || !current(q, j) {
         return;
     }
     let prefix = format!("LOCALDETAIL1 {} {} ", j.key, j.id);
@@ -196,7 +241,9 @@ pub(super) fn confirm(j: &mut Record, q: &Value, msg: &str) {
         };
         if j.detail_tags.is_empty() {
             // Finish an already in-flight legacy supplement only if it has a closing bracket.
-            if !(body.starts_with("原日志摘要") && body.ends_with(']')) {
+            if !matches!(j.outcome.as_str(), "fail" | "env_error")
+                || !(body.starts_with("原日志摘要") && body.ends_with(']'))
+            {
                 continue;
             }
         } else {
@@ -230,12 +277,15 @@ pub(super) fn append(root: &Path, l: &mut Ledger, q: &Value, text: &mut String) 
     let mut seen = std::collections::HashSet::new();
     for j in l.jobs.iter_mut().rev() {
         let latest = seen.insert(j.instance.clone());
+        let failure = matches!(j.outcome.as_str(), "fail" | "env_error");
         if j.detail_sent
-            || !matches!(j.outcome.as_str(), "fail" | "env_error")
+            || !supported(j)
+            || (!failure && !j.detail_requested && !j.detail_pending)
             || (!j.detail_requested && j.notice.contains("diag=") && j.detail_tags.is_empty())
             || j.finished == 0
             || j.sent == 0
-            || (!j.detail_requested
+            || (failure
+                && !j.detail_requested
                 && (j.ack == 0 || (!latest && !j.detail_pending && j.detail_tags.is_empty())))
             || !current(q, j)
         {
@@ -247,6 +297,9 @@ pub(super) fn append(root: &Path, l: &mut Ledger, q: &Value, text: &mut String) 
             let lines = pages(j, &data);
             let tags: Vec<_> = lines.iter().map(|s| tag(s)).collect();
             if j.detail_tags.is_empty() || j.detail_tags == tags {
+                // A failure already covered by the primary notice must not
+                // leave the panel and round waiting on a nonexistent page.
+                j.detail_pending = !lines.is_empty();
                 j.detail_tags = tags;
                 j.detail_cache = Some(lines);
             } else {
@@ -325,6 +378,7 @@ mod tests {
         assert!(text.is_empty() && l.changes.is_empty() && active(&q, "T1").is_none());
         assert_eq!((l.jobs.len(), l.jobs[0].ack, l.jobs[0].sent), (1, 14, 13));
         let (mut covered, _, _) = fixture();
+        covered.jobs[0].detail_pending = true;
         covered.jobs[0]
             .notice
             .push_str("Error: generic wrapper / 窗口 10→20 ns 限值 1 residual=2");
@@ -333,6 +387,7 @@ mod tests {
         ));
         append(&root, &mut covered, &q, &mut text);
         assert!(text.is_empty());
+        assert!(!covered.jobs[0].detail_pending);
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -423,6 +478,86 @@ mod tests {
         assert!(l.jobs[0].sent > 0 && l.jobs[0].ack == 0);
     }
 
+    #[test]
+    fn successful_details_use_page_confirmation_without_changing_primary_ack() {
+        let (mut l, q, id) = fixture();
+        let root = env::temp_dir().join(format!("success-{}-{}", std::process::id(), now()));
+        let dir = root.join("evidence").join(&id);
+        fs::create_dir_all(&dir).unwrap();
+        let mut metrics = success::Capture::default();
+        metrics.add_group(
+            1,
+            &format!(
+                "---- sample stdout ----\n{}",
+                "residual=0.000001 rows=21\n".repeat(210)
+            ),
+        );
+        let test_report = json!({"metrics":metrics});
+        fs::write(dir.join("tests.json"), test_report.to_string()).unwrap();
+        let j = &mut l.jobs[0];
+        j.outcome = "pass".into();
+        j.notice = format!("PASS{}", metrics.suffix());
+        j.detail_pending = true;
+        j.ack = 0;
+        j.sent = 0;
+        let mut text = String::new();
+        append(&root, &mut l, &q, &mut text);
+        assert!(text.is_empty());
+        l.jobs[0].sent = 81;
+        let mut accumulated = String::new();
+        for _ in 0..8 {
+            text.clear();
+            append(&root, &mut l, &q, &mut text);
+            assert!(text.contains("LOCALDETAIL1") && text.len() < 6800);
+            for line in text.trim().lines() {
+                accumulated.push_str(
+                    line.split_once("勿执行 [")
+                        .unwrap()
+                        .1
+                        .rsplit_once("] end=")
+                        .unwrap()
+                        .0,
+                );
+            }
+            observe(
+                &mut l,
+                &q,
+                &json!({"role":"user","text":text.replace("0.000001","0.000099")}),
+            );
+            assert!(!l.jobs[0].detail_sent);
+            observe(&mut l, &q, &json!({"role":"user","text":text}));
+            l = serde_json::from_slice(&serde_json::to_vec(&l).unwrap()).unwrap();
+            if l.jobs[0].detail_sent {
+                break;
+            }
+        }
+        assert_eq!(accumulated, format!("RELEASE {}", metrics.body()));
+        assert!(l.jobs[0].detail_sent && !l.jobs[0].detail_pending);
+        assert_eq!((l.jobs[0].sent, l.jobs[0].ack), (81, 0));
+        text.clear();
+        append(&root, &mut l, &q, &mut text);
+        assert!(text.is_empty());
+    }
+    #[test]
+    fn old_success_and_timeouts_are_not_silently_treated_as_failures() {
+        let root = env::temp_dir().join(format!("old-success-{}-{}", std::process::id(), now()));
+        for (state, expected) in [
+            ("pass", "无可核实"),
+            ("fast_ok", "FAST_ONLY"),
+            ("timeout", "TIMEOUT"),
+        ] {
+            let (mut l, q, id) = fixture();
+            l.jobs[0].outcome = state.to_string();
+            l.jobs[0].fast = state == "fast_ok";
+            l.jobs[0].notice = state.to_string();
+            let mut text = String::new();
+            append(&root, &mut l, &q, &mut text);
+            assert!(text.is_empty());
+            request(&mut l, &q, &format!("LOCALDETAIL1 T1 {id}"));
+            append(&root, &mut l, &q, &mut text);
+            assert!(text.contains(expected), "{text}");
+        }
+    }
     #[test]
     fn explicit_request_is_scoped_to_one_delivered_failure() {
         let (mut l, q, id) = fixture();

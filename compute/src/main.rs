@@ -20,6 +20,7 @@ mod patrol;
 mod preflight;
 #[cfg(test)]
 mod scenario;
+mod success;
 mod transfer;
 mod ui_lane;
 mod win;

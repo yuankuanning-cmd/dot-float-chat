@@ -236,13 +236,26 @@ mod tests {
         let vars = build::variables(&boxed.scratch()?, false)?;
         let meter = memory::Meter::default();
         let mut results = vec![];
+        let original = optimize::read(&prior.join("tests.json"));
+        let mut metrics = success::Capture::default();
         for (i, filter) in job.filters.split(',').enumerate() {
             let log = ev.join(format!("test-{i}.log"));
-            let args = vec![
-                "--test-threads=2".into(),
+            let group = &original["groups"][i];
+            let expected = group["passed"].as_u64().unwrap_or(0).max(1);
+            let ignored = group["ignored"].as_u64().unwrap_or(0);
+            let threads = if prior.join("cli.sha256").is_file() {
+                1
+            } else {
+                2
+            };
+            let mut args = vec![
+                format!("--test-threads={threads}"),
                 "--color=never".into(),
-                filter.into(),
+                "--show-output".into(),
             ];
+            if filter != "ALL" {
+                args.push(filter.into());
+            }
             let rc = meter.run(
                 &exe,
                 &args,
@@ -255,16 +268,17 @@ mod tests {
             )?;
             let data = fs::read_to_string(log)?;
             ensure!(
-                rc == 0 && data.contains("test result: ok. 1 passed; 0 failed;"),
+                build::counts(&data, rc) == Some((expected, ignored)),
                 "replay group {i}: {rc}, {}",
-                diagnostics::failure(&data)
+                diagnostics::failure(&diagnostics::failures_only(&data))
             );
-            results.push(json!({"filter":filter,"exit":rc,"passed":1}));
+            metrics.add_group(i + 1, &data);
+            results.push(json!({"filter":filter,"exit":rc,"passed":expected,"ignored":ignored}));
         }
         fs::write(
             ev.join("verified.json"),
             serde_json::to_vec_pretty(
-                &json!({"id":id,"binary":sha,"tree":spec["tree"],"groups":results,"sandbox":spec["sandbox"]}),
+                &json!({"id":id,"binary":sha,"tree":spec["tree"],"groups":results,"metrics":metrics,"sandbox":spec["sandbox"]}),
             )?,
         )?;
         fs::remove_dir_all(src)?;
