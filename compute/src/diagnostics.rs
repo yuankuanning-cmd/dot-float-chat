@@ -73,13 +73,23 @@ pub fn group(index: usize, filter: &str, code: u32, log: &str) -> serde_json::Va
     {
         "missing HDF5 runtime under runtime/resources/hdf5".to_owned()
     } else {
-        clean(raw.unwrap_or(&summary), 200)
+        let msg = raw.unwrap_or(&summary);
+        // Never populate the short error message from a large review's
+        // embedded pages. The measurement extractor handles its safe fields.
+        let label = msg.split_once('{').map_or(msg, |(label, _)| {
+            if msg.len() > 32_768 {
+                label.trim_end()
+            } else {
+                msg
+            }
+        });
+        clean(label, 200)
     };
     let mut result = serde_json::json!({"group":index,"exit_code":code,"test_name":test,"assertion_line":line,"first_error_msg":first,
         "environment":code==0xc0000135 || environment(log) || environment(&summary) || environment(&first)});
     let extra = expanded(log, &first);
     if !extra.is_empty() {
-        result["context"] = serde_json::json!(extra.chars().take(220).collect::<String>());
+        result["context"] = serde_json::json!(extra.chars().take(320).collect::<String>());
     }
     result
 }
@@ -434,7 +444,13 @@ pub fn expanded(log: &str, covered: &str) -> String {
                 format!("{record}: {}", sanitize(tail, tail.len(), false, true))
             }
         } else if s.contains("={") || s.contains(" {") {
-            continue;
+            if !lower.starts_with("error: ") {
+                continue;
+            }
+            let Some(fields) = super::success::review_fields(s) else {
+                continue;
+            };
+            fields
         } else if s.starts_with('{') {
             // Cargo JSON can contain the entire command, source code and local paths.
             let Ok(v) = serde_json::from_str::<serde_json::Value>(s) else {
