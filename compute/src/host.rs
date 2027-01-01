@@ -287,7 +287,21 @@ fn observe(ledger: &mut Ledger, q: &Value, row: &Value) {
                 None => continue,
             },
         };
+        if ledger.jobs.iter().any(|j| j.id == id) {
+            continue;
+        }
         let Some(instance) = active(q, key) else {
+            let reason = if wait_keys(q).contains(&key) {
+                "EXTERNAL"
+            } else {
+                "NOT_ACTIVE"
+            };
+            ledger.jobs.push(Record {
+                finished: now(),
+                outcome: "rejected".into(),
+                notice: format!("LOCALREJECT1 {key} {id} {reason}"),
+                ..record(key, id, "rejected")
+            });
             continue;
         };
         if rev.is_some() {
@@ -305,9 +319,6 @@ fn observe(ledger: &mut Ledger, q: &Value, row: &Value) {
             {
                 continue;
             }
-        }
-        if ledger.jobs.iter().any(|j| j.id == id) {
-            continue;
         }
         if ledger
             .changes
