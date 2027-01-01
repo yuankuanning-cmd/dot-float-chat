@@ -260,11 +260,19 @@ fn observe(ledger: &mut Ledger, q: &Value, row: &Value) {
             ledger.rules_seen.clear();
             continue;
         }
-        if let Some(id) = line.trim().strip_prefix("LOCALACK1 ") {
-            for j in &mut ledger.jobs {
-                if j.finished != 0 && id.split_ascii_whitespace().next() == Some(j.id.as_str()) {
-                    j.ack = now();
-                    j.sent = now()
+        if let Some(rest) = line.trim().strip_prefix("LOCALACK1 ") {
+            let parts: Vec<&str> = rest.split_ascii_whitespace().collect();
+            let oid = match parts.as_slice() {
+                [id] if wire::oid(id) => Some(*id),
+                [key, id] if wire::key(key) && wire::oid(id) => Some(*id),
+                _ => None,
+            };
+            if let Some(id) = oid {
+                for j in &mut ledger.jobs {
+                    if j.finished != 0 && j.id == id {
+                        j.ack = now();
+                        j.sent = now()
+                    }
                 }
             }
             continue;
